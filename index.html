@@ -1422,22 +1422,41 @@ ${catalogSummary}`;
           return;
         }
 
+        const newUid = `sku-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const computedTons = Number((qty * tpu).toFixed(4));
+        const cleanNote = skuNote.trim();
         const newItem = {
-          uid: `sku-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          uid: newUid,
           code,
           companyName: companyVal,
           name,
           warehouse: activeCompany.warehouseCode || '39D',
           qty,
-          tons: Number((qty * tpu).toFixed(4)),
+          tons: computedTons,
           tonsPerUnit: tpu,
-          note: skuNote.trim(),
+          note: cleanNote,
           createdAt: dateInputToIso(chosenAddedDate),
+        };
+
+        const addHistoryRecord = {
+          id: `addsku-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: dateInputToIso(chosenAddedDate),
+          txDate: chosenAddedDate,
+          receiptNo: '',
+          type: 'ADD_SKU',
+          skuUid: newUid,
+          code: companyVal,
+          name,
+          qty,
+          tons: computedTons,
+          source: 'Thêm vật tư',
+          note: cleanNote || 'Thêm vật tư mới vào kho',
         };
 
         updateActiveCompany((c) => ({
           ...c,
           inventory: [newItem, ...c.inventory],
+          transactions: [addHistoryRecord, ...c.transactions],
         }));
 
         setSkuCode('');
@@ -1777,6 +1796,19 @@ ${catalogSummary}`;
         const zeroCount = inventory.filter((i) => (Number(i.qty) || 0) <= 0).length;
         return { skuCount, totalQty, totalTons, lowCount, zeroCount };
       }, [inventory, lowThreshold]);
+
+      const availableCompanyOptions = useMemo(() => {
+        const namesSet = new Set();
+        (inventory || []).forEach((item) => {
+          const lbl = getItemCompanyLabel(item);
+          if (lbl) namesSet.add(lbl);
+        });
+        (appState.companies || []).forEach((comp) => {
+          const cName = String(comp?.name || '').trim();
+          if (cName) namesSet.add(cName);
+        });
+        return Array.from(namesSet).sort((a, b) => a.localeCompare(b, 'vi'));
+      }, [inventory, appState.companies]);
 
       const [deleteZeroModalOpen, setDeleteZeroModalOpen] = useState(false);
       const [selectedZeroUids, setSelectedZeroUids] = useState([]);
@@ -2366,6 +2398,20 @@ ${catalogSummary}`;
               nextInventory = [newSku, ...nextInventory];
               targetIdx = 0;
               createdSkuCount += 1;
+              newTxRecords.push({
+                id: `addsku-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: dateInputToIso(effectiveDate),
+                txDate: effectiveDate,
+                receiptNo: effectiveReceipt,
+                type: 'ADD_SKU',
+                skuUid: newUid,
+                code: rowCodeRaw,
+                name: rowNameRaw,
+                qty: initQty,
+                tons: initTons,
+                source: effectiveSource,
+                note: effectiveReceipt ? `Thêm vật tư mới • Số phiếu ${effectiveReceipt}` : 'Thêm vật tư mới từ phiếu ảnh',
+              });
             }
 
             const targetItem = nextInventory[targetIdx];
@@ -2576,6 +2622,15 @@ ${catalogSummary}`;
       };
 
       const handleUndoTransaction = (tx) => {
+        if (tx.type === 'ADD_SKU') {
+          updateActiveCompany((c) => ({
+            ...c,
+            inventory: tx.skuUid ? c.inventory.filter((item) => item.uid !== tx.skuUid) : c.inventory,
+            transactions: c.transactions.filter((t) => t.id !== tx.id),
+          }));
+          showToast(`Đã hoàn tác thêm vật tư mới ${tx.code} - ${tx.name}`, 'info');
+          return;
+        }
         const nextInv = inventory.map((item) => {
           const isMatch = tx.skuUid ? item.uid === tx.skuUid : getItemCompanyLabel(item) === tx.code;
           if (!isMatch) return item;
@@ -4053,21 +4108,37 @@ ${catalogSummary}`;
                 <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                      Lịch sử giao dịch Nhập / Xuất — {activeCompany.name}
+                      Lịch sử Nhập kho, Xuất kho &amp; Thêm vật tư mới — {activeCompany.name}
                     </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Ghi nhận đầy đủ các lượt Nhập kho, Xuất kho và Thêm vật tư mới
+                    </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('transaction')}
-                    className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold cursor-pointer"
-                  >
-                    + Tạo giao dịch mới
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAddSkuModalOpen(true)}
+                      className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                    >
+                      <IconPlus className="w-3.5 h-3.5" />
+                      <span>Thêm vật tư mới</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTxType('IN');
+                        setActiveTab('transaction');
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                    >
+                      + Nhập / Xuất kho
+                    </button>
+                  </div>
                 </div>
 
                 {transactions.length === 0 ? (
                   <div className="p-10 text-center space-y-2">
-                    <p className="text-sm font-semibold text-slate-600">Chưa có giao dịch Nhập/Xuất nào được thực hiện.</p>
+                    <p className="text-sm font-semibold text-slate-600">Chưa có lịch sử Nhập kho, Xuất kho hoặc Thêm vật tư mới nào.</p>
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -4088,7 +4159,24 @@ ${catalogSummary}`;
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
                         {transactions.map((tx) => {
+                          const isAddSku = tx.type === 'ADD_SKU';
                           const isIn = tx.type === 'IN';
+                          const badgeClass = isAddSku
+                            ? 'bg-indigo-100 text-indigo-800'
+                            : isIn
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-rose-100 text-rose-800';
+                          const badgeText = isAddSku
+                            ? 'THÊM VẬT TƯ MỚI'
+                            : isIn
+                            ? 'NHẬP KHO'
+                            : 'XUẤT KHO';
+                          const numColorClass = isAddSku
+                            ? 'text-indigo-700'
+                            : isIn
+                            ? 'text-emerald-700'
+                            : 'text-rose-700';
+                          const prefixSign = isAddSku ? '+' : isIn ? '+' : '−';
                           return (
                             <tr key={tx.id} className="hover:bg-slate-50/80">
                               <td className="py-3 px-4 text-slate-600 whitespace-nowrap tabular-nums">
@@ -4097,14 +4185,8 @@ ${catalogSummary}`;
                                 </span>
                               </td>
                               <td className="py-3 px-4 whitespace-nowrap">
-                                <span
-                                  className={`px-2.5 py-1 rounded-full text-xs font-extrabold ${
-                                    isIn
-                                      ? 'bg-emerald-100 text-emerald-800'
-                                      : 'bg-rose-100 text-rose-800'
-                                  }`}
-                                >
-                                  {isIn ? 'NHẬP KHO' : 'XUẤT KHO'}
+                                <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold ${badgeClass}`}>
+                                  {badgeText}
                                 </span>
                               </td>
                               <td className="py-3 px-4 font-bold text-slate-700 whitespace-nowrap">
@@ -4112,20 +4194,12 @@ ${catalogSummary}`;
                               </td>
                               <td className="py-3 px-4 font-bold text-brand-900 whitespace-nowrap">{tx.code}</td>
                               <td className="py-3 px-4 font-medium text-slate-800">{tx.name}</td>
-                              <td
-                                className={`py-3 px-4 text-right font-extrabold whitespace-nowrap tabular-nums ${
-                                  isIn ? 'text-emerald-700' : 'text-rose-700'
-                                }`}
-                              >
-                                {isIn ? '+' : '−'}
+                              <td className={`py-3 px-4 text-right font-extrabold whitespace-nowrap tabular-nums ${numColorClass}`}>
+                                {prefixSign}
                                 {formatQty(tx.qty)}
                               </td>
-                              <td
-                                className={`py-3 px-4 text-right font-bold whitespace-nowrap tabular-nums ${
-                                  isIn ? 'text-emerald-700' : 'text-rose-700'
-                                }`}
-                              >
-                                {isIn ? '+' : '−'}
+                              <td className={`py-3 px-4 text-right font-bold whitespace-nowrap tabular-nums ${numColorClass}`}>
+                                {prefixSign}
                                 {formatTons(tx.tons)}
                               </td>
                               <td className="py-3 px-4 text-center whitespace-nowrap">
@@ -4513,17 +4587,42 @@ ${catalogSummary}`;
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
-                    Tên công ty / Mã VT *
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-bold uppercase text-slate-600">
+                      Tên công ty *
+                    </label>
+                    <span className="text-[11px] font-semibold text-blue-700">
+                      Chọn có sẵn hoặc gõ mới
+                    </span>
+                  </div>
+                  <select
+                    value={availableCompanyOptions.includes(skuCode) ? skuCode : ''}
+                    onChange={(e) => {
+                      if (e.target.value) setSkuCode(e.target.value);
+                    }}
+                    className="w-full mb-2 px-3.5 py-2.5 rounded-xl border border-blue-200 bg-blue-50/50 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="">— Chọn từ danh sách tên công ty có sẵn ({availableCompanyOptions.length}) —</option>
+                    {availableCompanyOptions.map((compOpt) => (
+                      <option key={compOpt} value={compOpt}>
+                        {compOpt}
+                      </option>
+                    ))}
+                  </select>
                   <input
                     type="text"
                     required
+                    list="existing-company-names-list"
                     value={skuCode}
                     onChange={(e) => setSkuCode(e.target.value)}
-                    placeholder="VD: Tân Phú Sài Gòn..."
+                    placeholder="Hoặc chọn / gõ tên công ty (VD: Tân Phú Sài Gòn)..."
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold"
                   />
+                  <datalist id="existing-company-names-list">
+                    {availableCompanyOptions.map((compOpt) => (
+                      <option key={compOpt} value={compOpt} />
+                    ))}
+                  </datalist>
                 </div>
 
                 <div>
