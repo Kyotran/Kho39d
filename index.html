@@ -51,7 +51,7 @@
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 
   <script type="text/babel">
-    const { useState, useEffect, useMemo, useRef } = React;
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
 
     // =========================================================================
     // 1. DỮ LIỆU MẪU CHUẨN TỪ BẢNG TÊN CÔNG TY (31 DÒNG - KHO 39D)
@@ -94,6 +94,9 @@
     const STORAGE_KEY_V2 = 'wms_multicompany_state_v2';
     const STORAGE_KEY_API = 'wms_gemini_api_key_v1';
     const STORAGE_KEY_MODEL = 'wms_gemini_model_v1';
+    const STORAGE_KEY_GSHEET_URL = 'wms_gsheet_webapp_url_v1';
+    const STORAGE_KEY_GSHEET_AUTO_PUSH = 'wms_gsheet_auto_push_v1';
+    const STORAGE_KEY_GSHEET_AUTO_PULL = 'wms_gsheet_auto_pull_v1';
     const LEGACY_KEYS = {
       INVENTORY: 'tantao_39d_inventory_v1',
       TRANSACTIONS: 'tantao_39d_transactions_v1',
@@ -181,6 +184,41 @@
       transactions: [],
       stockChecks: [],
     });
+
+    const sanitizeAppState = (rawState) => {
+      if (!rawState || !Array.isArray(rawState.companies) || rawState.companies.length === 0) {
+        return null;
+      }
+      const companies = rawState.companies.map((c, idx) => {
+        const shouldRestore = isMergedSampleInventory(c.inventory);
+        const wh = String(c.warehouseCode || '39D').trim().toUpperCase() || '39D';
+        const compId = String(c.id || `comp-${idx}-${Date.now()}`);
+        return {
+          id: compId,
+          name: String(c.name || `Công ty ${idx + 1}`).trim(),
+          warehouseCode: wh,
+          address: String(c.address || '').trim(),
+          lowThreshold: Number(c.lowThreshold) >= 0 ? Number(c.lowThreshold) : 20,
+          inventory: shouldRestore
+            ? ensureUniqueSkuItems(
+                INITIAL_INVENTORY.map((i) => ({ ...i, uid: `${compId}-${i.uid}`, warehouse: wh })),
+                wh
+              )
+            : ensureUniqueSkuItems(c.inventory, wh),
+          transactions: Array.isArray(c.transactions) ? c.transactions : [],
+          stockChecks: Array.isArray(c.stockChecks) ? c.stockChecks : [],
+        };
+      });
+
+      const activeId = companies.some((c) => c.id === rawState.activeCompanyId)
+        ? rawState.activeCompanyId
+        : companies[0].id;
+
+      return {
+        activeCompanyId: activeId,
+        companies,
+      };
+    };
 
     // =========================================================================
     // 2. HÀM ĐỊNH DẠNG SỐ & XỬ LÝ NGÔN NGỮ / CHỨNG TỪ / HÌNH ẢNH
@@ -273,7 +311,6 @@
       return m ? m[1].trim() : '';
     };
 
-    // Chuẩn hóa tên công ty theo mẫu phiếu Tân Tạo (VD: "Công ty Cổ Phần Tân Phú Sài Gòn" -> "Tân Phú Sài Gòn")
     const normalizeCustomerCompanyName = (rawCompany) => {
       const cleaned = String(rawCompany || '')
         .replace(/\s+/g, ' ')
@@ -289,7 +326,6 @@
       return withoutPrefix || cleaned;
     };
 
-    // Tìm vật tư khớp trong kho từ gợi ý mã/tên công ty và tên vật tư
     const matchInventoryItemFromHint = (codeOrCompanyHint, nameHint, inventoryList) => {
       if (!Array.isArray(inventoryList) || inventoryList.length === 0) return null;
       const cNorm = normalizeText(codeOrCompanyHint);
@@ -332,7 +368,6 @@
       return bestScore >= 25 ? bestItem : null;
     };
 
-    // Phân tích văn bản chứng từ / OCR thành bản nháp phiếu
     function parseReceiptTextToDraft(rawText, inventoryList) {
       const text = String(rawText || '').trim();
       if (!text) {
@@ -424,7 +459,6 @@
       };
     }
 
-    // Xoay ảnh DataURL theo góc deltaDeg (0, 90, 180, 270) và nén nhẹ để gửi AI
     function renderRotatedDataUrl(dataUrl, deltaDeg = 0) {
       return new Promise((resolve, reject) => {
         const img = new Image();
@@ -461,7 +495,6 @@
       });
     }
 
-    // Gọi Gemini API bóc tách 1 phiếu ảnh thành cấu trúc chuẩn
     async function extractTransactionsFromImageWithGemini({
       base64Data,
       mimeType,
@@ -601,7 +634,6 @@ ${catalogSummary}`;
       throw lastErr || new Error('Không thể phân tích ảnh bằng AI.');
     }
 
-    // Bộ phân tích lệnh chữ tiếng Việt
     function parseNaturalCommand(rawText, inventoryList) {
       const text = String(rawText || '').trim();
       if (!text) {
@@ -701,7 +733,6 @@ ${catalogSummary}`;
       };
     }
 
-    // Phân tích file Excel / CSV được tải lên
     function parseUploadedSpreadsheet(arrayBuffer, fileName) {
       const workbook = XLSX.read(arrayBuffer, { type: 'array' });
       const sheetNames = workbook.SheetNames || [];
@@ -771,7 +802,7 @@ ${catalogSummary}`;
           const whIdx = normCells.findIndex((c) => c.includes('kho') || c === 'warehouse');
           const qtyIdx = normCells.findIndex((c) => c === 'so luong' || c === 'soluong' || c === 'ton' || c === 'qty' || c.includes('so luong ton'));
           const tonsIdx = normCells.findIndex((c) => c.includes('tan') || c === 'tons' || c.includes('trong luong'));
-          const noteIdx = normCells.findIndex((c) => c === 'ghi chu' || c === 'ghichu' || c === 'note' || c.includes('ghi chu'));
+          const noteIdx = normCells.findIndex((c) => c.includes('ghi chu') || c === 'ghichu' || c === 'note' || c.includes('ghi chu'));
           const tpuIdx = normCells.findIndex((c) => c.includes('dinh muc') || c.includes('tonsperunit') || c.includes('tan/dv'));
 
           colMap = {
@@ -956,6 +987,12 @@ ${catalogSummary}`;
       </svg>
     );
 
+    const IconSync = ({ className = 'w-4 h-4' }) => (
+      <svg className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+      </svg>
+    );
+
     // =========================================================================
     // 4. ỨNG DỤNG CHÍNH: QUẢN LÝ XUẤT NHẬP TỒN KHO ĐA CÔNG TY
     // =========================================================================
@@ -964,48 +1001,14 @@ ${catalogSummary}`;
         try {
           const savedV3 = localStorage.getItem(STORAGE_KEY_V3);
           if (savedV3) {
-            const parsed = JSON.parse(savedV3);
-            if (parsed && Array.isArray(parsed.companies) && parsed.companies.length > 0) {
-              return {
-                ...parsed,
-                companies: parsed.companies.map((c) => {
-                  const shouldRestore = isMergedSampleInventory(c.inventory);
-                  const wh = c.warehouseCode || '39D';
-                  return {
-                    ...c,
-                    inventory: shouldRestore
-                      ? ensureUniqueSkuItems(
-                          INITIAL_INVENTORY.map((i) => ({ ...i, uid: `${c.id}-${i.uid}`, warehouse: wh })),
-                          wh
-                        )
-                      : ensureUniqueSkuItems(c.inventory, wh),
-                  };
-                }),
-              };
-            }
+            const sanitized = sanitizeAppState(JSON.parse(savedV3));
+            if (sanitized) return sanitized;
           }
 
           const savedV2 = localStorage.getItem(STORAGE_KEY_V2);
           if (savedV2) {
-            const parsed = JSON.parse(savedV2);
-            if (parsed && Array.isArray(parsed.companies) && parsed.companies.length > 0) {
-              return {
-                ...parsed,
-                companies: parsed.companies.map((c) => {
-                  const shouldRestore = isMergedSampleInventory(c.inventory);
-                  const wh = c.warehouseCode || '39D';
-                  return {
-                    ...c,
-                    inventory: shouldRestore
-                      ? ensureUniqueSkuItems(
-                          INITIAL_INVENTORY.map((i) => ({ ...i, uid: `${c.id}-${i.uid}`, warehouse: wh })),
-                          wh
-                        )
-                      : ensureUniqueSkuItems(c.inventory, wh),
-                  };
-                }),
-              };
-            }
+            const sanitized = sanitizeAppState(JSON.parse(savedV2));
+            if (sanitized) return sanitized;
           }
 
           const legacyInv = localStorage.getItem(LEGACY_KEYS.INVENTORY);
@@ -1029,13 +1032,209 @@ ${catalogSummary}`;
         }
       });
 
+      const [gsheetUrl, setGsheetUrl] = useState(() => {
+        try {
+          return localStorage.getItem(STORAGE_KEY_GSHEET_URL) || '';
+        } catch {
+          return '';
+        }
+      });
+
+      const [gsheetAutoPush, setGsheetAutoPush] = useState(() => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY_GSHEET_AUTO_PUSH);
+          return raw === null ? true : raw === 'true';
+        } catch {
+          return true;
+        }
+      });
+
+      const [gsheetAutoPull, setGsheetAutoPull] = useState(() => {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY_GSHEET_AUTO_PULL);
+          return raw === null ? true : raw === 'true';
+        } catch {
+          return true;
+        }
+      });
+
+      const [gsheetSyncStatus, setGsheetSyncStatus] = useState('idle');
+      const [gsheetLastSyncAt, setGsheetLastSyncAt] = useState('');
+      const [gsheetModalOpen, setGsheetModalOpen] = useState(false);
+      const [gsheetUrlDraft, setGsheetUrlDraft] = useState('');
+      const [gsheetAutoPushDraft, setGsheetAutoPushDraft] = useState(true);
+      const [gsheetAutoPullDraft, setGsheetAutoPullDraft] = useState(true);
+
+      const isPullingFromSheetRef = useRef(false);
+      const hasAutoPulledOnMountRef = useRef(false);
+      const pushTimerRef = useRef(null);
+
+      const [toast, setToast] = useState(null);
+      const showToast = useCallback((message, type = 'success') => {
+        setToast({ id: Date.now(), message, type });
+      }, []);
+      useEffect(() => {
+        if (!toast) return;
+        const timer = setTimeout(() => setToast(null), 4500);
+        return () => clearTimeout(timer);
+      }, [toast]);
+
+      const pushStateToGoogleSheets = useCallback(
+        async (targetUrl, stateToPush, silent = false) => {
+          const cleanUrl = String(targetUrl || '').trim();
+          if (!cleanUrl) return false;
+          setGsheetSyncStatus('syncing');
+          try {
+            const resp = await fetch(cleanUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ state: stateToPush }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data?.ok === false) {
+              throw new Error(data?.error || `HTTP ${resp.status}`);
+            }
+            const syncTime = data?.updatedAt || new Date().toISOString();
+            setGsheetLastSyncAt(syncTime);
+            setGsheetSyncStatus('synced');
+            if (!silent) {
+              showToast('Đã lưu & đồng bộ dữ liệu lên Google Sheets.', 'success');
+            }
+            return true;
+          } catch (err) {
+            setGsheetSyncStatus('error');
+            if (!silent) {
+              showToast(`Lỗi đồng bộ lên Sheet: ${err?.message || 'Không kết nối được'}`, 'error');
+            }
+            return false;
+          }
+        },
+        [showToast]
+      );
+
+      const pullStateFromGoogleSheets = useCallback(
+        async (targetUrl, silent = false) => {
+          const cleanUrl = String(targetUrl || '').trim();
+          if (!cleanUrl) {
+            if (!silent) {
+              showToast('Vui lòng nhập Google Apps Script Web App URL trước.', 'error');
+            }
+            return false;
+          }
+          setGsheetSyncStatus('syncing');
+          try {
+            const sep = cleanUrl.includes('?') ? '&' : '?';
+            const resp = await fetch(`${cleanUrl}${sep}_t=${Date.now()}`, {
+              method: 'GET',
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data?.ok === false) {
+              throw new Error(data?.error || `HTTP ${resp.status}`);
+            }
+            if (!data?.state) {
+              setGsheetSyncStatus('synced');
+              if (!silent) {
+                showToast('Sheet hiện chưa có dữ liệu. Bạn có thể bấm "Đẩy dữ liệu lên Sheet".', 'info');
+              }
+              return false;
+            }
+            const sanitized = sanitizeAppState(data.state);
+            if (!sanitized) {
+              throw new Error('Cấu trúc dữ liệu trên Sheet không hợp lệ.');
+            }
+            isPullingFromSheetRef.current = true;
+            setAppState(sanitized);
+            try {
+              localStorage.setItem(STORAGE_KEY_V3, JSON.stringify(sanitized));
+            } catch {}
+            setGsheetLastSyncAt(data?.updatedAt || new Date().toISOString());
+            setGsheetSyncStatus('synced');
+            if (!silent) {
+              showToast('Đã tải & đồng bộ dữ liệu mới nhất từ Google Sheets.', 'success');
+            }
+            return true;
+          } catch (err) {
+            setGsheetSyncStatus('error');
+            if (!silent) {
+              showToast(`Lỗi tải dữ liệu từ Sheet: ${err?.message || 'Không kết nối được'}`, 'error');
+            }
+            return false;
+          }
+        },
+        [showToast]
+      );
+
       useEffect(() => {
         try {
           localStorage.setItem(STORAGE_KEY_V3, JSON.stringify(appState));
         } catch (err) {
           console.error('Lỗi lưu localStorage:', err);
         }
-      }, [appState]);
+
+        if (isPullingFromSheetRef.current) {
+          isPullingFromSheetRef.current = false;
+          return;
+        }
+
+        if (gsheetUrl.trim() && gsheetAutoPush) {
+          if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = setTimeout(() => {
+            pushStateToGoogleSheets(gsheetUrl, appState, true);
+          }, 700);
+        }
+
+        return () => {
+          if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+        };
+      }, [appState, gsheetUrl, gsheetAutoPush, pushStateToGoogleSheets]);
+
+      useEffect(() => {
+        if (hasAutoPulledOnMountRef.current) return;
+        hasAutoPulledOnMountRef.current = true;
+        if (gsheetUrl.trim() && gsheetAutoPull) {
+          pullStateFromGoogleSheets(gsheetUrl, true);
+        }
+      }, [gsheetUrl, gsheetAutoPull, pullStateFromGoogleSheets]);
+
+      const openGsheetModal = () => {
+        setGsheetUrlDraft(gsheetUrl);
+        setGsheetAutoPushDraft(gsheetAutoPush);
+        setGsheetAutoPullDraft(gsheetAutoPull);
+        setGsheetModalOpen(true);
+      };
+
+      const handleSaveGsheetSettings = async (e) => {
+        e.preventDefault();
+        const trimmedUrl = gsheetUrlDraft.trim();
+        setGsheetUrl(trimmedUrl);
+        setGsheetAutoPush(Boolean(gsheetAutoPushDraft));
+        setGsheetAutoPull(Boolean(gsheetAutoPullDraft));
+        try {
+          localStorage.setItem(STORAGE_KEY_GSHEET_URL, trimmedUrl);
+          localStorage.setItem(STORAGE_KEY_GSHEET_AUTO_PUSH, String(Boolean(gsheetAutoPushDraft)));
+          localStorage.setItem(STORAGE_KEY_GSHEET_AUTO_PULL, String(Boolean(gsheetAutoPullDraft)));
+        } catch {}
+        setGsheetModalOpen(false);
+        if (trimmedUrl) {
+          showToast('Đã lưu Web App URL Google Sheets. Đang đồng bộ...', 'success');
+          if (gsheetAutoPullDraft) {
+            await pullStateFromGoogleSheets(trimmedUrl, true);
+          } else if (gsheetAutoPushDraft) {
+            await pushStateToGoogleSheets(trimmedUrl, appState, true);
+          }
+        } else {
+          setGsheetSyncStatus('idle');
+          showToast('Đã xóa cấu hình Google Sheets.', 'info');
+        }
+      };
+
+      const handleManualSyncNow = async () => {
+        if (!gsheetUrl.trim()) {
+          openGsheetModal();
+          return;
+        }
+        await pullStateFromGoogleSheets(gsheetUrl, false);
+      };
 
       const [geminiApiKey, setGeminiApiKey] = useState(() => {
         try {
@@ -1108,20 +1307,8 @@ ${catalogSummary}`;
       };
 
       const [activeTab, setActiveTab] = useState('inventory');
-
-      const [toast, setToast] = useState(null);
-      const showToast = (message, type = 'success') => {
-        setToast({ id: Date.now(), message, type });
-      };
-      useEffect(() => {
-        if (!toast) return;
-        const timer = setTimeout(() => setToast(null), 4500);
-        return () => clearTimeout(timer);
-      }, [toast]);
-
       const [showGuideModal, setShowGuideModal] = useState(false);
 
-      // Modal Đổi tên công ty
       const [editCompanyModalOpen, setEditCompanyModalOpen] = useState(false);
       const [editCompName, setEditCompName] = useState('');
       const [editCompWarehouse, setEditCompWarehouse] = useState('');
@@ -1153,7 +1340,6 @@ ${catalogSummary}`;
         showToast(`Đã cập nhật ${trimmedName} (Kho ${trimmedWh})`, 'success');
       };
 
-      // Modal Thêm công ty mới
       const [addCompanyModalOpen, setAddCompanyModalOpen] = useState(false);
       const [newCompName, setNewCompName] = useState('');
       const [newCompWarehouse, setNewCompWarehouse] = useState('');
@@ -1214,7 +1400,6 @@ ${catalogSummary}`;
         showToast('Đã xóa công ty khỏi danh sách.', 'info');
       };
 
-      // Modal Thêm vật tư mới
       const [addSkuModalOpen, setAddSkuModalOpen] = useState(false);
       const [skuCode, setSkuCode] = useState('');
       const [skuName, setSkuName] = useState('');
@@ -1264,7 +1449,6 @@ ${catalogSummary}`;
         showToast(`Đã thêm dòng ${companyVal} - ${name}`, 'success');
       };
 
-      // Modal Chỉnh sửa vật tư
       const [editSkuModalOpen, setEditSkuModalOpen] = useState(false);
       const [editingSkuUid, setEditingSkuUid] = useState('');
       const [editingOriginalCode, setEditingOriginalCode] = useState('');
@@ -1333,9 +1517,6 @@ ${catalogSummary}`;
         showToast(`Đã cập nhật vật tư ${nextCompanyVal} - ${nextName}`, 'success');
       };
 
-      // =========================================================================
-      // 6. NHẬP / XUẤT EXCEL (.XLSX) & CSV (.CSV)
-      // =========================================================================
       const fileInputRef = useRef(null);
       const [importPreviewModal, setImportPreviewModal] = useState(null);
       const [importTargetMode, setImportTargetMode] = useState('current');
@@ -1508,9 +1689,6 @@ ${catalogSummary}`;
         setImportPreviewModal(null);
       };
 
-      // =========================================================================
-      // 7. TẠO GIAO DỊCH (CHỮ, FORM & QUÉT HÀNG LOẠT TỐI ĐA 5 ẢNH - TÁCH RIÊNG PHIẾU)
-      // =========================================================================
       const [commandText, setCommandText] = useState('');
       const [commandFeedback, setCommandFeedback] = useState(null);
 
@@ -2334,9 +2512,6 @@ ${catalogSummary}`;
         });
       };
 
-      // =========================================================================
-      // 8. KIỂM TRA TỒN KHO & HOÀN TÁC GIAO DỊCH
-      // =========================================================================
       const checkedItem = useMemo(
         () => inventory.find((i) => i.uid === checkUid) || inventory.find((i) => getItemCompanyLabel(i) === checkCode) || inventory[0],
         [inventory, checkUid, checkCode]
@@ -2474,7 +2649,6 @@ ${catalogSummary}`;
             className="hidden"
           />
 
-          {/* HEADER */}
           <header className="bg-gradient-to-r from-brand-900 via-brand-800 to-blue-800 text-white shadow-md">
             <div className="max-w-7xl mx-auto px-3 sm:px-6 py-3.5 sm:py-4 space-y-3">
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
@@ -2490,6 +2664,23 @@ ${catalogSummary}`;
                       <span className="text-xs text-blue-200">
                         Quản lý Xuất • Nhập • Tồn Đa Công Ty
                       </span>
+                      {gsheetUrl.trim() && (
+                        <span
+                          className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                            gsheetSyncStatus === 'syncing'
+                              ? 'bg-amber-400/20 text-amber-200 border-amber-300/40'
+                              : gsheetSyncStatus === 'error'
+                              ? 'bg-rose-500/30 text-rose-200 border-rose-300/40'
+                              : 'bg-emerald-500/25 text-emerald-200 border-emerald-300/40'
+                          }`}
+                        >
+                          {gsheetSyncStatus === 'syncing'
+                            ? '⏳ Đang đồng bộ Sheet...'
+                            : gsheetSyncStatus === 'error'
+                            ? '⚠️ Lỗi Sheet'
+                            : '✓ Sheet đã nối'}
+                        </span>
+                      )}
                     </div>
                     <h1 className="text-sm sm:text-lg font-extrabold tracking-tight leading-snug mt-1 break-words">
                       {activeCompany.name}
@@ -2501,6 +2692,24 @@ ${catalogSummary}`;
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleManualSyncNow}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-xs sm:text-sm font-extrabold shadow-sm transition cursor-pointer"
+                    title="Tải dữ liệu mới nhất từ Google Sheets"
+                  >
+                    <IconSync className={`w-4 h-4 ${gsheetSyncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                    <span>{gsheetSyncStatus === 'syncing' ? 'Đang đồng bộ...' : 'Đồng bộ Sheet'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={openGsheetModal}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs sm:text-sm font-bold border border-white/25 transition cursor-pointer"
+                  >
+                    <span>🔗 Cấu hình Sheet</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -2592,9 +2801,7 @@ ${catalogSummary}`;
             </div>
           </header>
 
-          {/* MAIN */}
           <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5">
-            {/* KPI */}
             <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
               <div className="bg-white rounded-2xl p-3.5 sm:p-4 shadow-sm border border-slate-200/80">
                 <p className="text-xs font-semibold text-slate-500">Tổng dòng (Tên công ty)</p>
@@ -2632,7 +2839,6 @@ ${catalogSummary}`;
               </div>
             </section>
 
-            {/* TABS */}
             <nav className="bg-white p-1.5 rounded-2xl shadow-sm border border-slate-200/80 grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               {[
                 { id: 'inventory', label: '1. Bảng Tồn Kho', badge: inventory.length },
@@ -2667,7 +2873,6 @@ ${catalogSummary}`;
               })}
             </nav>
 
-            {/* TAB 1: BẢNG TỒN KHO */}
             {activeTab === 'inventory' && (
               <section className="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
                 <div className="p-4 sm:p-5 border-b border-slate-200 space-y-3">
@@ -2677,7 +2882,7 @@ ${catalogSummary}`;
                         Báo cáo tồn kho — Kho {activeCompany.warehouseCode}
                       </h2>
                       <p className="text-xs text-slate-500">
-                        Quản lý tồn kho, ghi chú sau tồn kho và đồng bộ qua Excel / CSV
+                        Quản lý tồn kho, ghi chú sau tồn kho và đồng bộ qua Google Sheets / Excel / CSV
                       </p>
                     </div>
 
@@ -2758,7 +2963,6 @@ ${catalogSummary}`;
                   </div>
                 </div>
 
-                {/* Bảng PC */}
                 <div className="hidden md:block overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
@@ -2871,7 +3075,6 @@ ${catalogSummary}`;
                   </table>
                 </div>
 
-                {/* Danh sách Card Mobile */}
                 <div className="md:hidden divide-y divide-slate-100">
                   {filteredInventory.length === 0 ? (
                     <div className="p-8 text-center text-sm text-slate-500">
@@ -2970,7 +3173,6 @@ ${catalogSummary}`;
               </section>
             )}
 
-            {/* TAB 2: TẠO GIAO DỊCH (CHỮ / ẢNH HÀNG LOẠT TỐI ĐA 5 ẢNH - TÁCH RIÊNG TỪNG PHIẾU) */}
             {activeTab === 'transaction' && (
               <div className="space-y-5">
                 <section className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-4 sm:p-6 space-y-4">
@@ -3053,7 +3255,6 @@ ${catalogSummary}`;
 
                   {imageQueue.length > 0 && (
                     <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
-                      {/* Thanh chọn từng ảnh trong danh sách tối đa 5 ảnh */}
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
                           {imageQueue.map((img, idx) => (
@@ -3182,7 +3383,6 @@ ${catalogSummary}`;
                     </div>
                   )}
 
-                  {/* XEM TRƯỚC TÁCH RIÊNG TỪNG PHIẾU */}
                   {receiptDrafts.length > 0 && (
                     <div className="p-4 rounded-2xl bg-emerald-50/50 border border-emerald-200 space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3372,7 +3572,6 @@ ${catalogSummary}`;
                   )}
                 </section>
 
-                {/* LỆNH CHỮ & FORM NHẬP XUẤT */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                   <section className="lg:col-span-6 bg-white rounded-2xl shadow-sm border border-slate-200/80 p-4 sm:p-6 space-y-4">
                     <div>
@@ -3638,7 +3837,6 @@ ${catalogSummary}`;
               </div>
             )}
 
-            {/* TAB 3: KIỂM TRA SỐ LƯỢNG TỒN */}
             {activeTab === 'check' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <section className="lg:col-span-6 bg-white rounded-2xl shadow-sm border border-slate-200/80 p-4 sm:p-6 space-y-4">
@@ -3850,7 +4048,6 @@ ${catalogSummary}`;
               </div>
             )}
 
-            {/* TAB 4: LỊCH SỬ GIAO DỊCH */}
             {activeTab === 'history' && (
               <section className="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
                 <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -3957,19 +4154,113 @@ ${catalogSummary}`;
             )}
           </main>
 
-          {/* FOOTER */}
           <footer className="bg-white border-t border-slate-200 py-4 px-3 sm:px-6 text-xs text-slate-500">
             <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
               <span>
                 <strong>{activeCompany.name}</strong> • Mã kho: <strong>{activeCompany.warehouseCode}</strong>
               </span>
               <span>
-                Đồng bộ dữ liệu qua <strong>Xuất Excel (.xlsx)</strong> / <strong>Nhập CSV / Excel</strong>
+                {gsheetUrl.trim() && gsheetLastSyncAt
+                  ? `Đồng bộ Google Sheets lúc ${formatDateTime(gsheetLastSyncAt)}`
+                  : 'Đồng bộ qua Google Sheets • Xuất Excel (.xlsx) • Nhập CSV / Excel'}
               </span>
             </div>
           </footer>
 
-          {/* MODAL CÀI ĐẶT API KEY */}
+          {gsheetModalOpen && (
+            <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+              <form
+                onSubmit={handleSaveGsheetSettings}
+                className="bg-white rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4"
+              >
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                  <div>
+                    <h3 className="text-base sm:text-lg font-extrabold text-brand-900">
+                      Đồng bộ Google Sheets &amp; Apps Script
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Dùng chung dữ liệu giữa PC và Điện thoại miễn phí
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGsheetModalOpen(false)}
+                    className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                    Google Apps Script Web App URL
+                  </label>
+                  <input
+                    type="url"
+                    value={gsheetUrlDraft}
+                    onChange={(e) => setGsheetUrlDraft(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+
+                <div className="space-y-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs sm:text-sm">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-semibold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={gsheetAutoPullDraft}
+                      onChange={(e) => setGsheetAutoPullDraft(e.target.checked)}
+                      className="w-4 h-4 rounded accent-blue-600"
+                    />
+                    <span>Tự động tải dữ liệu mới từ Sheet khi mở ứng dụng</span>
+                  </label>
+
+                  <label className="flex items-center gap-2.5 cursor-pointer font-semibold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={gsheetAutoPushDraft}
+                      onChange={(e) => setGsheetAutoPushDraft(e.target.checked)}
+                      className="w-4 h-4 rounded accent-blue-600"
+                    />
+                    <span>Tự động đẩy lên Sheet khi có thay đổi (Nhập/Xuất/Sửa)</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!gsheetUrlDraft.trim()) {
+                        showToast('Nhập Web App URL trước khi đẩy dữ liệu.', 'error');
+                        return;
+                      }
+                      pushStateToGoogleSheets(gsheetUrlDraft.trim(), appState, false);
+                    }}
+                    className="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 cursor-pointer"
+                  >
+                    ↑ Đẩy dữ liệu hiện tại lên Sheet
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setGsheetModalOpen(false)}
+                      className="px-4 py-2 rounded-xl text-xs sm:text-sm font-bold bg-slate-100 text-slate-700 cursor-pointer"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-4 py-2 rounded-xl text-xs sm:text-sm font-bold bg-brand-800 text-white cursor-pointer"
+                    >
+                      Lưu &amp; Đồng bộ
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          )}
+
           {apiSettingsOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <form
@@ -3983,7 +4274,7 @@ ${catalogSummary}`;
                   <button
                     type="button"
                     onClick={() => setApiSettingsOpen(false)}
-                    className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold cursor-pointer"
+                    className="p-1.5 rounded-lg bg-slate-100 text-xs font-bold cursor-pointer"
                   >
                     ✕
                   </button>
@@ -4036,7 +4327,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL ĐỔI TÊN CÔNG TY */}
           {editCompanyModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <form
@@ -4113,7 +4403,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL THÊM CÔNG TY MỚI */}
           {addCompanyModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <form
@@ -4204,7 +4493,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL THÊM VẬT TƯ MỚI */}
           {addSkuModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <form
@@ -4327,7 +4615,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL CHỈNH SỬA VẬT TƯ */}
           {editSkuModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <form
@@ -4428,7 +4715,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL NHẬP EXCEL / CSV */}
           {importPreviewModal && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <div className="bg-white rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -4530,7 +4816,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL XÓA TÊN VT ĐÃ HẾT */}
           {deleteZeroModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <div className="bg-white rounded-2xl max-w-lg w-full max-h-[88vh] flex flex-col p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -4600,7 +4885,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL XÓA CÔNG TY */}
           {confirmDeleteCompOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <div className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -4627,7 +4911,6 @@ ${catalogSummary}`;
             </div>
           )}
 
-          {/* MODAL HƯỚNG DẪN */}
           {showGuideModal && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[88vh] overflow-y-auto p-5 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -4645,7 +4928,8 @@ ${catalogSummary}`;
                 </div>
                 <div className="space-y-3 text-xs sm:text-sm text-slate-700 leading-relaxed">
                   <p>1. Mở trang web bằng Chrome/Safari và chọn <strong>Thêm vào màn hình chính</strong> để tạo biểu tượng ứng dụng.</p>
-                  <p>2. Dùng <strong>Xuất Excel (.xlsx)</strong> hoặc <strong>Nhập CSV / Excel</strong> để chuyển số liệu qua lại giữa máy tính và điện thoại.</p>
+                  <p>2. Tạo file Google Sheet + Google Apps Script để lấy <strong>Web app URL</strong>, sau đó bấm <strong>🔗 Cấu hình Sheet</strong> trên thanh công cụ để dán URL và bật tự động đồng bộ giữa PC và điện thoại.</p>
+                  <p>3. Bạn cũng có thể dùng <strong>Xuất Excel (.xlsx)</strong> hoặc <strong>Nhập CSV / Excel</strong> bất cứ lúc nào để sao lưu hoặc chuyển số liệu.</p>
                 </div>
                 <div className="flex justify-end pt-2">
                   <button
