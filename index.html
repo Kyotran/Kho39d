@@ -207,6 +207,7 @@
             : ensureUniqueSkuItems(c.inventory, wh),
           transactions: Array.isArray(c.transactions) ? c.transactions : [],
           stockChecks: Array.isArray(c.stockChecks) ? c.stockChecks : [],
+          monthlyArchive: c.monthlyArchive && typeof c.monthlyArchive === 'object' ? c.monthlyArchive : {},
         };
       });
 
@@ -254,6 +255,16 @@
       }
       const now = new Date();
       return `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+    };
+
+    const getCurrentMonthKey = () => {
+      const now = new Date();
+      return `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+    };
+
+    const monthSortValue = (mk) => {
+      const [m, y] = String(mk || '').split('/').map(Number);
+      return (y || 0) * 12 + (m || 0);
     };
 
     const formatDateTime = (isoString) => {
@@ -1373,6 +1384,124 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           ),
         }));
       };
+
+      // ====== TỔNG KẾT THÁNG: tự lưu lịch sử các tháng đã qua ======
+      const [currentMonthKey, setCurrentMonthKey] = useState(getCurrentMonthKey);
+      const [selectedMonthKey, setSelectedMonthKey] = useState('');
+      const [monthlySearch, setMonthlySearch] = useState('');
+
+      useEffect(() => {
+        const t = setInterval(() => {
+          const k = getCurrentMonthKey();
+          setCurrentMonthKey((prev) => (prev === k ? prev : k));
+        }, 60000);
+        return () => clearInterval(t);
+      }, []);
+
+      useEffect(() => {
+        setAppState((prev) => {
+          let changed = false;
+          const companies = prev.companies.map((c) => {
+            const byMonth = {};
+            (c.transactions || []).forEach((tx) => {
+              const mk = getMonthKeyFromTx(tx);
+              if (monthSortValue(mk) < monthSortValue(currentMonthKey)) {
+                (byMonth[mk] = byMonth[mk] || []).push(tx);
+              }
+            });
+            const archive = { ...(c.monthlyArchive || {}) };
+            let cChanged = false;
+            Object.entries(byMonth).forEach(([mk, list]) => {
+              const sig = list.map((t) => t.id).sort().join('|');
+              const ex = archive[mk];
+              if (!ex || ex.sig !== sig) {
+                archive[mk] = {
+                  monthKey: mk,
+                  closedAt: ex?.closedAt || new Date().toISOString(),
+                  sig,
+                  transactions: list,
+                };
+                cChanged = true;
+              }
+            });
+            if (!cChanged) return c;
+            changed = true;
+            return { ...c, monthlyArchive: archive };
+          });
+          return changed ? { ...prev, companies } : prev;
+        });
+      }, [appState.companies, currentMonthKey]);
+
+      const currentMonthTransactions = useMemo(
+        () => transactions.filter((tx) => monthSortValue(getMonthKeyFromTx(tx)) >= monthSortValue(currentMonthKey)),
+        [transactions, currentMonthKey]
+      );
+
+      const multiWarehouse = appState.companies.length > 1;
+
+      const monthlyList = useMemo(() => {
+        const entries = {};
+        const ensureEntry = (mk) => {
+          if (!entries[mk]) entries[mk] = { monthKey: mk, closed: true, closedAt: '', txs: [] };
+          return entries[mk];
+        };
+        appState.companies.forEach((c) => {
+          const tag = (tx) => ({ ...tx, _comp: c.name });
+          Object.values(c.monthlyArchive || {}).forEach((a) => {
+            const e = ensureEntry(a.monthKey);
+            if (a.closedAt && (!e.closedAt || a.closedAt < e.closedAt)) e.closedAt = a.closedAt;
+            (a.transactions || []).forEach((tx) => e.txs.push(tag(tx)));
+          });
+          (c.transactions || []).forEach((tx) => {
+            if (monthSortValue(getMonthKeyFromTx(tx)) >= monthSortValue(currentMonthKey)) {
+              const e = ensureEntry(currentMonthKey);
+              e.closed = false;
+              e.txs.push(tag(tx));
+            }
+          });
+        });
+        const cur = ensureEntry(currentMonthKey);
+        cur.closed = false;
+
+        return Object.values(entries)
+          .map((e) => {
+            let inQty = 0, inTons = 0, outQty = 0, outTons = 0, inCount = 0, outCount = 0, skuCount = 0;
+            const byCompany = {};
+            const byWarehouse = {};
+            e.txs.forEach((tx) => {
+              if (tx.type === 'ADD_SKU') { skuCount += 1; return; }
+              if (tx.type !== 'IN' && tx.type !== 'OUT') return;
+              const rawLabel = String(tx.code || '').trim() || 'Chưa rõ';
+              const key = compactCode(rawLabel) || 'chuaro';
+              if (!byCompany[key]) byCompany[key] = { company: rawLabel, inQty: 0, inTons: 0, outQty: 0, outTons: 0 };
+              // ưu tiên nhãn viết đúng (không phải toàn chữ HOA)
+              if (byCompany[key].company === byCompany[key].company.toUpperCase() && rawLabel !== rawLabel.toUpperCase()) {
+                byCompany[key].company = rawLabel;
+              }
+              const wk = tx._comp || '';
+              if (!byWarehouse[wk]) byWarehouse[wk] = { warehouse: wk, inQty: 0, inTons: 0, outQty: 0, outTons: 0, count: 0 };
+              const q = Number(tx.qty) || 0;
+              const t = Number(tx.tons) || 0;
+              byWarehouse[wk].count += 1;
+              if (tx.type === 'IN') {
+                inQty += q; inTons += t; inCount += 1;
+                byCompany[key].inQty += q; byCompany[key].inTons += t;
+                byWarehouse[wk].inQty += q; byWarehouse[wk].inTons += t;
+              } else {
+                outQty += q; outTons += t; outCount += 1;
+                byCompany[key].outQty += q; byCompany[key].outTons += t;
+                byWarehouse[wk].outQty += q; byWarehouse[wk].outTons += t;
+              }
+            });
+            const sortedTxs = [...e.txs].sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+            return {
+              ...e, txs: sortedTxs, inQty, inTons, outQty, outTons, inCount, outCount, skuCount,
+              byCompany: Object.values(byCompany).sort((x, y) => x.company.localeCompare(y.company, 'vi')),
+              byWarehouse: Object.values(byWarehouse).sort((x, y) => x.warehouse.localeCompare(y.warehouse, 'vi')),
+            };
+          })
+          .sort((x, y) => monthSortValue(y.monthKey) - monthSortValue(x.monthKey));
+      }, [appState.companies, currentMonthKey]);
 
       const handleUpdateInventoryNote = (uid, nextNote) => {
         updateActiveCompany((c) => ({
@@ -3346,13 +3475,14 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
               </div>
             </section>
 
-            <nav className="bg-white p-1.5 rounded-2xl shadow-sm border border-slate-200/80 grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+            <nav className="bg-white p-1.5 rounded-2xl shadow-sm border border-slate-200/80 grid grid-cols-2 sm:grid-cols-6 gap-1.5">
               {[
                 { id: 'inventory', label: '1. Bảng Tồn Kho', badge: inventory.length },
                 { id: 'transaction', label: '2. Tạo GD (Chữ / Ảnh)', badge: null },
                 { id: 'check', label: '3. Kiểm Tra Số Lượng Tồn', badge: null },
-                { id: 'history', label: '4. Lịch Sử Giao Dịch', badge: transactions.length },
+                { id: 'history', label: '4. Lịch Sử Giao Dịch', badge: currentMonthTransactions.length },
                 { id: 'reports', label: '5. Báo Cáo & Tổng Kết', badge: null },
+                { id: 'monthly', label: '6. Tổng Kết Tháng', badge: monthlyList.length },
               ].map((tab) => {
                 const active = activeTab === tab.id;
                 return (
@@ -4565,10 +4695,10 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                 <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                      Lịch sử Nhập kho, Xuất kho &amp; Thêm vật tư mới — {activeCompany.name}
+                      Lịch sử tháng {currentMonthKey} — {activeCompany.name}
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Ghi nhận đầy đủ các lượt Nhập kho, Xuất kho và Thêm vật tư mới
+                      Chỉ hiển thị giao dịch tháng hiện tại. Sang tháng mới, lịch sử tự được lưu vào tab "6. Tổng Kết Tháng".
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -4593,9 +4723,12 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                   </div>
                 </div>
 
-                {transactions.length === 0 ? (
+                {currentMonthTransactions.length === 0 ? (
                   <div className="p-10 text-center space-y-2">
-                    <p className="text-sm font-semibold text-slate-600">Chưa có lịch sử Nhập kho, Xuất kho hoặc Thêm vật tư mới nào.</p>
+                    <p className="text-sm font-semibold text-slate-600">Tháng {currentMonthKey} chưa có giao dịch nào.</p>
+                    {monthlyList.length > 1 && (
+                      <button type="button" onClick={() => setActiveTab('monthly')} className="text-xs font-bold text-brand-800 hover:underline cursor-pointer">Xem lịch sử các tháng trước →</button>
+                    )}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -4615,7 +4748,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
-                        {transactions.map((tx) => {
+                        {currentMonthTransactions.map((tx) => {
                           const isAddSku = tx.type === 'ADD_SKU';
                           const isIn = tx.type === 'IN';
                           const badgeClass = isAddSku
@@ -4683,6 +4816,195 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                 )}
               </section>
             )}
+
+            {activeTab === 'monthly' && (() => {
+              const selected =
+                monthlyList.find((m) => m.monthKey === selectedMonthKey) || monthlyList.find((m) => m.monthKey === currentMonthKey) || monthlyList[0];
+              const q = normalizeText(monthlySearch);
+              const shownTxs = selected
+                ? selected.txs.filter((tx) => !q || normalizeText(`${tx.name} ${tx.code} ${tx._comp || ''} ${tx.receiptNo || ''}`).includes(q))
+                : [];
+              return (
+                <section className="space-y-4">
+                  <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-4 sm:p-5">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900">Tổng kết theo tháng — Tất cả công ty{multiWarehouse ? ` (${appState.companies.length} kho/công ty)` : ''}</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Tổng hợp toàn bộ giao dịch trong tháng của tất cả công ty. Khi qua tháng mới, lịch sử tháng cũ được tự động lưu tại đây. Bấm vào một tháng để xem chi tiết.
+                    </p>
+                    <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                      {monthlyList.map((m) => {
+                        const active = selected && selected.monthKey === m.monthKey;
+                        return (
+                          <button
+                            key={m.monthKey}
+                            type="button"
+                            onClick={() => { setSelectedMonthKey(m.monthKey); setMonthlySearch(''); }}
+                            className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                              active ? 'border-brand-800 bg-brand-50 ring-2 ring-brand-800/20' : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-sm font-extrabold text-slate-900">Tháng {m.monthKey}</span>
+                              <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-full ${m.closed ? 'bg-slate-200 text-slate-700' : 'bg-emerald-100 text-emerald-800'}`}>
+                                {m.closed ? 'Đã lưu' : 'Đang mở'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1">{m.txs.length} giao dịch</p>
+                            <p className="text-xs font-bold text-emerald-700 tabular-nums mt-1">+ {formatTons(m.inTons)} tấn</p>
+                            <p className="text-xs font-bold text-rose-700 tabular-nums">− {formatTons(m.outTons)} tấn</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {selected && (
+                    <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
+                      <div className="p-4 sm:p-5 border-b border-slate-200 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-base font-bold text-slate-900">
+                            Chi tiết tháng {selected.monthKey}
+                            {selected.closed && selected.closedAt ? (
+                              <span className="ml-2 text-xs font-semibold text-slate-500">(lưu ngày {formatDateTime(selected.closedAt).split(' ').pop()})</span>
+                            ) : null}
+                          </h3>
+                          <input
+                            type="text"
+                            value={monthlySearch}
+                            onChange={(e) => setMonthlySearch(e.target.value)}
+                            placeholder="Tìm tên VT / công ty / số phiếu..."
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold w-full sm:w-64"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-100">
+                            <p className="text-[11px] font-bold text-emerald-800">Nhập kho ({selected.inCount} lượt)</p>
+                            <p className="text-sm font-extrabold text-emerald-700 tabular-nums">{formatQty(selected.inQty)} bao</p>
+                            <p className="text-xs font-bold text-emerald-700 tabular-nums">{formatTons(selected.inTons)} tấn</p>
+                          </div>
+                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-100">
+                            <p className="text-[11px] font-bold text-rose-800">Xuất kho ({selected.outCount} lượt)</p>
+                            <p className="text-sm font-extrabold text-rose-700 tabular-nums">{formatQty(selected.outQty)} bao</p>
+                            <p className="text-xs font-bold text-rose-700 tabular-nums">{formatTons(selected.outTons)} tấn</p>
+                          </div>
+                          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                            <p className="text-[11px] font-bold text-slate-600">Chênh lệch (Nhập − Xuất)</p>
+                            <p className="text-sm font-extrabold text-slate-800 tabular-nums">{formatQty(selected.inQty - selected.outQty)} bao</p>
+                            <p className="text-xs font-bold text-slate-700 tabular-nums">{formatTons(selected.inTons - selected.outTons)} tấn</p>
+                          </div>
+                          <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-100">
+                            <p className="text-[11px] font-bold text-indigo-800">Vật tư mới thêm</p>
+                            <p className="text-sm font-extrabold text-indigo-700 tabular-nums">{selected.skuCount} mã</p>
+                          </div>
+                        </div>
+
+                        {multiWarehouse && selected.byWarehouse.length > 0 && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                              <thead>
+                                <tr className="bg-slate-50 text-slate-600 text-[11px] uppercase tracking-wider border-b border-slate-200">
+                                  <th className="py-2 px-3 font-bold">Kho / Công ty quản lý</th>
+                                  <th className="py-2 px-3 font-bold text-right">Số GD</th>
+                                  <th className="py-2 px-3 font-bold text-right">Nhập (tấn)</th>
+                                  <th className="py-2 px-3 font-bold text-right">Xuất (tấn)</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {selected.byWarehouse.map((r) => (
+                                  <tr key={r.warehouse}>
+                                    <td className="py-2 px-3 font-bold text-slate-800">{r.warehouse}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums">{r.count}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-emerald-700 font-bold">{formatTons(r.inTons)}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-rose-700 font-bold">{formatTons(r.outTons)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {selected.byCompany.length > 0 && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                              <thead>
+                                <tr className="bg-slate-50 text-slate-600 text-[11px] uppercase tracking-wider border-b border-slate-200">
+                                  <th className="py-2 px-3 font-bold">Công ty</th>
+                                  <th className="py-2 px-3 font-bold text-right">Nhập (bao)</th>
+                                  <th className="py-2 px-3 font-bold text-right">Nhập (tấn)</th>
+                                  <th className="py-2 px-3 font-bold text-right">Xuất (bao)</th>
+                                  <th className="py-2 px-3 font-bold text-right">Xuất (tấn)</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {selected.byCompany.map((r) => (
+                                  <tr key={r.company}>
+                                    <td className="py-2 px-3 font-bold text-brand-900">{r.company}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-emerald-700 font-bold">{formatQty(r.inQty)}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-emerald-700">{formatTons(r.inTons)}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-rose-700 font-bold">{formatQty(r.outQty)}</td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-rose-700">{formatTons(r.outTons)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+
+                      {shownTxs.length === 0 ? (
+                        <div className="p-8 text-center text-sm font-semibold text-slate-500">Không có giao dịch nào.</div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-slate-50 text-slate-600 text-xs uppercase tracking-wider border-b border-slate-200">
+                                <th className="py-3 px-4 font-bold">Ngày</th>
+                                <th className="py-3 px-4 font-bold">Loại</th>
+                                <th className="py-3 px-4 font-bold">Số phiếu</th>
+                                {multiWarehouse && <th className="py-3 px-4 font-bold">Kho</th>}
+                                <th className="py-3 px-4 font-bold">Tên công ty</th>
+                                <th className="py-3 px-4 font-bold">Tên VT</th>
+                                <th className="py-3 px-4 font-bold text-right">SL</th>
+                                <th className="py-3 px-4 font-bold text-right">Tấn</th>
+                                <th className="py-3 px-4 font-bold">Ghi chú</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
+                              {shownTxs.map((tx) => {
+                                const isAdd = tx.type === 'ADD_SKU';
+                                const isIn = tx.type === 'IN';
+                                const badge = isAdd ? 'bg-indigo-100 text-indigo-800' : isIn ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800';
+                                const color = isAdd ? 'text-indigo-700' : isIn ? 'text-emerald-700' : 'text-rose-700';
+                                const sign = isIn || isAdd ? '+' : '−';
+                                return (
+                                  <tr key={tx.id} className="hover:bg-slate-50/80">
+                                    <td className="py-2.5 px-4 font-bold text-slate-800 whitespace-nowrap tabular-nums">
+                                      {tx.txDate ? tx.txDate.split('-').reverse().join('/') : formatDateTime(tx.timestamp)}
+                                    </td>
+                                    <td className="py-2.5 px-4 whitespace-nowrap">
+                                      <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold ${badge}`}>
+                                        {isAdd ? 'THÊM VẬT TƯ MỚI' : isIn ? 'NHẬP KHO' : 'XUẤT KHO'}
+                                      </span>
+                                    </td>
+                                    <td className="py-2.5 px-4 font-bold text-slate-700 whitespace-nowrap">{tx.receiptNo || '—'}</td>
+                                    {multiWarehouse && <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">{tx._comp}</td>}
+                                    <td className="py-2.5 px-4 font-bold text-brand-900 whitespace-nowrap">{tx.code}</td>
+                                    <td className="py-2.5 px-4 font-medium text-slate-800">{tx.name}</td>
+                                    <td className={`py-2.5 px-4 text-right font-extrabold tabular-nums ${color}`}>{sign}{formatQty(tx.qty)}</td>
+                                    <td className={`py-2.5 px-4 text-right font-bold tabular-nums ${color}`}>{sign}{formatTons(tx.tons)}</td>
+                                    <td className="py-2.5 px-4 text-slate-600">{tx.note}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
 
             {activeTab === 'reports' && (
               <section className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-4 sm:p-6 space-y-5">
