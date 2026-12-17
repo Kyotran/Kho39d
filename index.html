@@ -1432,6 +1432,29 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
         });
       }, [appState.companies, currentMonthKey]);
 
+      // Số tấn của vật tư LUÔN = Số lượng × Định mức (số lượng là gốc). Tự sửa mọi sai lệch tích lũy.
+      useEffect(() => {
+        setAppState((prev) => {
+          let changed = false;
+          const companies = prev.companies.map((c) => {
+            let cChanged = false;
+            const inv = (c.inventory || []).map((item) => {
+              const tpu = Number(item.tonsPerUnit);
+              const q = Number(item.qty) || 0;
+              if (!(tpu > 0)) return item;
+              const exact = Number((q * tpu).toFixed(4));
+              if (Math.abs((Number(item.tons) || 0) - exact) < 0.00005) return item;
+              cChanged = true;
+              return { ...item, tons: exact };
+            });
+            if (!cChanged) return c;
+            changed = true;
+            return { ...c, inventory: inv };
+          });
+          return changed ? { ...prev, companies } : prev;
+        });
+      }, [appState.companies]);
+
       const currentMonthTransactions = useMemo(
         () => transactions.filter((tx) => monthSortValue(getMonthKeyFromTx(tx)) >= monthSortValue(currentMonthKey)),
         [transactions, currentMonthKey]
