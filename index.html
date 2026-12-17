@@ -347,46 +347,75 @@
       return withoutPrefix || cleaned;
     };
 
+    // Tìm tên công ty chuẩn trong kho (VD "CÔNG TY TNHH HÀNH TINH VANG" -> "Hành Tinh Vàng")
+    const resolveCompanyLabel = (hint, inventoryList) => {
+      const hComp = compactCode(hint);
+      if (!hComp || !Array.isArray(inventoryList)) return '';
+      const labels = [...new Set(inventoryList.map(getItemCompanyLabel).filter(Boolean))];
+      let best = '';
+      let bestScore = 0;
+      for (const lbl of labels) {
+        const lComp = compactCode(lbl);
+        if (!lComp) continue;
+        let sc = 0;
+        if (lComp === hComp) sc = 100;
+        else if (lComp.length >= 3 && hComp.includes(lComp)) sc = 80;
+        else if (hComp.length >= 4 && lComp.includes(hComp)) sc = 60;
+        if (sc > bestScore || (sc === bestScore && sc > 0 && lComp.length > compactCode(best).length)) {
+          bestScore = sc;
+          best = lbl;
+        }
+      }
+      return bestScore >= 60 ? best : '';
+    };
+
+    const nameTokens = (str) =>
+      new Set(normalizeText(str).split(/[^a-z0-9]+/).filter((t) => t.length >= 3));
+
+    // Điểm khớp TÊN vật tư (0 = không khớp). Công ty KHÔNG được tính điểm ở đây.
+    const scoreItemName = (itemName, hintName) => {
+      const a = compactCode(itemName);
+      const b = compactCode(hintName);
+      if (!a || !b) return 0;
+      if (a === b) return 100;
+      if (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))) return 80;
+      const ta = nameTokens(itemName);
+      const tb = nameTokens(hintName);
+      const shared = [...ta].filter((t) => tb.has(t));
+      if (shared.length === 0) return 0;
+      const hasDigitToken = shared.some((t) => /\d/.test(t) && t.length >= 4);
+      const coversAll = shared.length === Math.min(ta.size, tb.size);
+      return hasDigitToken && coversAll ? 60 : 0;
+    };
+
+    // Khớp chặt: phải đúng CÔNG TY (nếu nhận ra) và đúng TÊN VT. Không bao giờ khớp chỉ vì trùng công ty.
     const matchInventoryItemFromHint = (codeOrCompanyHint, nameHint, inventoryList) => {
       if (!Array.isArray(inventoryList) || inventoryList.length === 0) return null;
-      const cNorm = normalizeText(codeOrCompanyHint);
-      const cComp = compactCode(codeOrCompanyHint);
-      const nNorm = normalizeText(nameHint);
-      const nComp = compactCode(nameHint);
+      const company = resolveCompanyLabel(codeOrCompanyHint, inventoryList);
+      const hasNameHint = Boolean(compactCode(nameHint));
+
+      if (!hasNameHint) {
+        // Chỉ có công ty: chỉ khớp khi công ty đó có đúng 1 dòng
+        if (!company) return null;
+        const pool = inventoryList.filter((i) => getItemCompanyLabel(i) === company);
+        return pool.length === 1 ? pool[0] : null;
+      }
+
+      const pool = company
+        ? inventoryList.filter((i) => getItemCompanyLabel(i) === company)
+        : inventoryList;
+      const minScore = company ? 60 : 80;
 
       let bestItem = null;
       let bestScore = 0;
-
-      for (const item of inventoryList) {
-        const compLabel = getItemCompanyLabel(item);
-        const itemCompNorm = normalizeText(compLabel);
-        const itemCompCompact = compactCode(compLabel);
-        const itemNameNorm = normalizeText(item.name);
-        const itemNameCompact = compactCode(item.name);
-
-        let score = 0;
-        if (cNorm && (itemCompNorm === cNorm || (cComp.length >= 2 && itemCompCompact === cComp))) {
-          score += 50;
-        } else if (cNorm && (itemCompNorm.includes(cNorm) || cNorm.includes(itemCompNorm))) {
-          score += 25;
-        }
-
-        if (nNorm && (itemNameNorm === nNorm || (nComp.length >= 3 && itemNameCompact.includes(nComp)) || (itemNameCompact.length >= 3 && nComp.includes(itemNameCompact)))) {
-          score += 60;
-        } else if (nNorm) {
-          const tokens = nNorm.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
-          for (const tk of tokens) {
-            if (itemNameNorm.includes(tk)) score += 12;
-          }
-        }
-
-        if (score > bestScore) {
-          bestScore = score;
+      for (const item of pool) {
+        const sc = scoreItemName(item.name, nameHint);
+        if (sc > bestScore) {
+          bestScore = sc;
           bestItem = item;
         }
       }
-
-      return bestScore >= 25 ? bestItem : null;
+      return bestScore >= minScore ? bestItem : null;
     };
 
     function parseReceiptTextToDraft(rawText, inventoryList) {
@@ -438,7 +467,7 @@
           const matched = matchInventoryItemFromHint(detectedCompany || rawCode, rawCode, inventoryList);
           rows.push({
             id: `ocr-row-${Date.now()}-${rows.length}`,
-            code: matched ? getItemCompanyLabel(matched) : (detectedCompany || rawCode),
+            code: matched ? getItemCompanyLabel(matched) : (resolveCompanyLabel(detectedCompany, inventoryList) || detectedCompany || rawCode),
             name: matched ? matched.name : rawCode,
             qty: qtyVal,
             tons: tonsVal,
@@ -528,27 +557,39 @@
         throw new Error('Vui lòng nhập Gemini API Key.');
       }
 
-      const catalogSummary = (inventoryList || [])
-        .slice(0, 60)
-        .map((i) => `- Công ty/Mã VT: "${getItemCompanyLabel(i)}" | Tên VT: "${i.name}" | Định mức: ${i.tonsPerUnit}`)
+      // Danh mục nhóm theo công ty để AI nhận ra đúng tên công ty (chỉ để chuẩn hóa tên công ty)
+      const byCompany = {};
+      (inventoryList || []).forEach((i) => {
+        const lbl = getItemCompanyLabel(i);
+        if (!lbl) return;
+        (byCompany[lbl] = byCompany[lbl] || []).push(i.name);
+      });
+      const catalogSummary = Object.entries(byCompany)
+        .slice(0, 80)
+        .map(([lbl, names]) => `- ${lbl}: ${names.slice(0, 40).join(' ; ')}`)
         .join('\n');
 
-      const prompt = `Bạn là trợ lý kế toán kho. Hãy đọc ảnh phiếu nhập/xuất kho này và trích xuất JSON theo schema.
-Lưu ý quan trọng:
-- "type": "OUT" nếu là phiếu xuất kho, "IN" nếu là phiếu nhập kho.
-- "docDate": định dạng YYYY-MM-DD (nếu có trên phiếu).
-- "receiptNo": số phiếu (ví dụ "00125").
-- "companyName": tên công ty khách hàng/nhà cung cấp trên phiếu (ví dụ "Tân Phú Sài Gòn").
-- "rows": danh sách vật tư trong phiếu, mỗi phần tử gồm:
-  + "code": tên công ty hoặc mã VT (ưu tiên khớp danh mục dưới nếu giống)
-  + "name": tên vật tư (ví dụ "PP 310MK10")
-  + "qty": số lượng (số dương)
-  + "tons": trọng lượng tấn nếu có trên phiếu (hoặc tính theo định mức)
-  + "tonsPerUnit": trọng lượng 1 đơn vị tính bằng tấn (mặc định 0.025)
-  + "note": ghi chú ngắn nếu có
+      const prompt = `Bạn là trợ lý kế toán kho. Đọc ảnh PHIẾU NHẬP KHO / XUẤT KHO (mẫu 01-VT / 02-VT của kho Tân Tạo) và trả về DUY NHẤT một JSON.
 
-Danh mục hiện có trong kho:
-${catalogSummary}`;
+CẤU TRÚC PHIẾU - đọc đúng vị trí từng thông tin:
+1. Tiêu đề phía trên "CÔNG TY CỔ PHẦN KHAI THÁC & PHÁT TRIỂN KHO VẬN TÂN TẠO" là CÔNG TY KHO (đơn vị lập phiếu). TUYỆT ĐỐI KHÔNG lấy làm companyName.
+2. companyName = tên KHÁCH HÀNG lấy ở dòng "Của:" (phiếu nhập) hoặc "Xuất cho:" (phiếu xuất). Bỏ chữ "Công ty TNHH / Cổ phần / CP". Ví dụ "Công ty TNHH Hành Tinh Vàng" -> "Hành Tinh Vàng".
+3. Dòng "Ngày:" có thể có chữ viết tay (VD "TCNM1206780") là SỐ CONT/tham chiếu, KHÔNG phải tên công ty hay tên vật tư. Đưa vào "refNo".
+4. Bảng hàng hóa, mỗi dòng hàng gồm các cột: STT | TÊN HÀNG VÀ QUY CÁCH PHẨM CHẤT HÀNG HÓA | ĐVT | MÃ KHO | CHỨNG TỪ | THỰC NHẬP/THỰC XUẤT | TRỌNG LƯỢNG | SL PALLETS | LOẠI PALLETS | GHI CHÚ.
+   - name = nội dung CỘT "TÊN HÀNG VÀ QUY CÁCH..." chép NGUYÊN VĂN từng ký tự in trên phiếu (VD "MLLDPE XN9999SS"). KHÔNG đoán, KHÔNG sửa, KHÔNG thay bằng tên trong danh mục kho, KHÔNG lấy tên công ty làm tên vật tư.
+   - qty = số bao: lấy cột THỰC NHẬP/THỰC XUẤT nếu có số, nếu trống thì lấy cột CHỨNG TỪ (VD 990).
+   - tons = số ở cột TRỌNG LƯỢNG của CHÍNH dòng hàng đó (tấn, VD 24.75). Nếu không đọc được thì để null.
+   - Bỏ qua dòng "Tổng cộng". Mỗi mặt hàng chỉ xuất hiện ĐÚNG 1 lần trong rows (không lặp lại dòng tổng).
+5. "type": "IN" nếu tiêu đề là PHIẾU NHẬP KHO, "OUT" nếu PHIẾU XUẤT KHO.
+6. "docDate": ngày trên phiếu, định dạng YYYY-MM-DD (phiếu dùng dd/mm/yyyy). "receiptNo": giá trị ô "Số:" (VD "00033").
+
+DANH MỤC KHO HIỆN CÓ (CHỈ dùng để viết đúng chính tả tên công ty; KHÔNG dùng để đoán tên vật tư. Vật tư không có trong danh mục là bình thường - vẫn chép đúng tên in trên phiếu):
+${catalogSummary}
+
+Ví dụ kết quả đúng cho một phiếu nhập:
+{"type":"IN","docDate":"2026-12-16","receiptNo":"00033","companyName":"Hành Tinh Vàng","refNo":"TCNM1206780","rows":[{"name":"MLLDPE XN9999SS","qty":990,"tons":24.75}]}
+
+Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
 
       const candidateModels = [
         modelName || 'gemini-3.5-flash-lite',
@@ -575,6 +616,7 @@ ${catalogSummary}`;
               ],
               generationConfig: {
                 responseMimeType: 'application/json',
+                temperature: 0,
               },
             }),
           });
@@ -600,27 +642,41 @@ ${catalogSummary}`;
           const defaultCompany = normalizeCustomerCompanyName(parsedJson?.companyName || '');
           const rawRows = Array.isArray(parsedJson?.rows) ? parsedJson.rows : [];
 
+          const refNo = String(parsedJson?.refNo || '').trim();
+          const seenRowKeys = new Set();
           const mappedRows = rawRows
             .map((r, idx) => {
-              const rowCode = normalizeCustomerCompanyName(r?.code || defaultCompany) || String(r?.code || '').trim();
               const rowName = String(r?.name || '').trim();
+              if (!rowName || /^t[oổ]ng\s*c[oộ]ng$/i.test(rowName)) return null;
+              const companyHint = normalizeCustomerCompanyName(r?.code || '') || defaultCompany;
               const qty = Math.max(0, Number(r?.qty) || 0);
-              const tpu = Math.max(0, Number(r?.tonsPerUnit) || 0.025);
+              const matched = matchInventoryItemFromHint(companyHint, rowName, inventoryList);
+              const resolvedCompany = resolveCompanyLabel(companyHint, inventoryList);
+              const rowCode = matched ? getItemCompanyLabel(matched) : (resolvedCompany || companyHint);
+              const tpu = matched
+                ? Number(matched.tonsPerUnit) || 0.025
+                : Math.max(0, Number(r?.tonsPerUnit) || 0) || (qty > 0 && Number(r?.tons) > 0 ? Number((Number(r.tons) / qty).toFixed(6)) : 0.025);
               const tons = Number(r?.tons) > 0 ? Number(r.tons) : Number((qty * tpu).toFixed(4));
-              const matched = matchInventoryItemFromHint(rowCode, rowName, inventoryList);
+              const key = `${compactCode(rowCode)}|${compactCode(rowName)}|${qty}|${tons}`;
+              if (seenRowKeys.has(key)) return null;
+              seenRowKeys.add(key);
+              const noteParts = [];
+              if (receiptNo) noteParts.push(`Số phiếu ${receiptNo}`);
+              if (refNo) noteParts.push(refNo);
+              if (r?.note) noteParts.push(String(r.note).trim());
               return {
                 id: `ai-row-${Date.now()}-${idx}`,
-                code: matched ? getItemCompanyLabel(matched) : rowCode,
+                code: rowCode,
                 name: matched ? matched.name : rowName,
                 qty: qty || 1,
                 tons,
-                tonsPerUnit: matched ? matched.tonsPerUnit : tpu,
+                tonsPerUnit: tpu,
                 isNewSku: !matched,
                 matchedUid: matched ? matched.uid : '',
-                note: String(r?.note || '').trim() || (receiptNo ? `Số phiếu ${receiptNo}` : ''),
+                note: noteParts.join(' • '),
               };
             })
-            .filter((r) => r.code || r.name);
+            .filter((r) => r && (r.code || r.name));
 
           return {
             type,
@@ -2763,17 +2819,27 @@ ${catalogSummary}`;
             }
 
             if (targetIdx === -1) {
+              // Dùng lại VT đã có (hoặc vừa tạo trong lần ghi nhận này) nếu trùng công ty + tên
+              const compForNew = resolveCompanyLabel(rowCodeRaw, nextInventory) || rowCodeRaw;
+              targetIdx = nextInventory.findIndex(
+                (i) =>
+                  compactCode(getItemCompanyLabel(i)) === compactCode(compForNew) &&
+                  compactCode(i.name) === compactCode(rowNameRaw)
+              );
+            }
+
+            if (targetIdx === -1) {
+              const compForNew = resolveCompanyLabel(rowCodeRaw, nextInventory) || rowCodeRaw;
               const newUid = `sku-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-              const initQty = effectiveType === 'IN' ? rowQty : 0;
-              const initTons = effectiveType === 'IN' ? rowTons : 0;
+              // Tạo VT mới với tồn = 0; số lượng phiếu sẽ được cộng ĐÚNG 1 LẦN ở bước nhập/xuất bên dưới
               const newSku = {
                 uid: newUid,
-                code: rowCodeRaw.toUpperCase(),
-                companyName: rowCodeRaw,
+                code: compForNew.toUpperCase(),
+                companyName: compForNew,
                 name: rowNameRaw,
                 warehouse: activeCompany.warehouseCode || '39D',
-                qty: initQty,
-                tons: initTons,
+                qty: 0,
+                tons: 0,
                 tonsPerUnit: rowTpu,
                 note: effectiveReceipt ? `Số phiếu ${effectiveReceipt}` : '',
                 createdAt: dateInputToIso(effectiveDate),
@@ -2788,10 +2854,10 @@ ${catalogSummary}`;
                 receiptNo: effectiveReceipt,
                 type: 'ADD_SKU',
                 skuUid: newUid,
-                code: rowCodeRaw,
+                code: compForNew,
                 name: rowNameRaw,
-                qty: initQty,
-                tons: initTons,
+                qty: 0,
+                tons: 0,
                 source: effectiveSource,
                 note: effectiveReceipt ? `Thêm vật tư mới • Số phiếu ${effectiveReceipt}` : 'Thêm vật tư mới từ phiếu ảnh',
               });
