@@ -257,6 +257,10 @@
       return `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
     };
 
+    // Khóa nhận diện 1 dòng phiếu: cùng loại + số phiếu + ngày + công ty + tên VT
+    const txDupKey = (type, receiptNo, date, company, name) =>
+      `${type}|${compactCode(receiptNo)}|${String(date || '').slice(0, 10)}|${compactCode(company)}|${compactCode(name)}`;
+
     const getCurrentMonthKey = () => {
       const now = new Date();
       return `${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
@@ -1432,6 +1436,37 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
         });
       }, [appState.companies, currentMonthKey]);
 
+      // Gộp các cặp cũ "THÊM VẬT TƯ MỚI (0)" + "NHẬP KHO" cùng phiếu thành 1 dòng "NHẬP KHO (VẬT TƯ MỚI)"
+      useEffect(() => {
+        setAppState((prev) => {
+          let changed = false;
+          const companies = prev.companies.map((c) => {
+            const txs = c.transactions || [];
+            const dropIds = new Set();
+            const flagIds = new Set();
+            txs.forEach((a) => {
+              if (a.type !== 'ADD_SKU' || (Number(a.qty) || 0) !== 0 || !a.skuUid || !a.receiptNo) return;
+              const inTx = txs.find(
+                (t) => t.type === 'IN' && t.skuUid === a.skuUid && t.receiptNo === a.receiptNo && !flagIds.has(t.id)
+              );
+              if (inTx) {
+                dropIds.add(a.id);
+                flagIds.add(inTx.id);
+              }
+            });
+            if (dropIds.size === 0) return c;
+            changed = true;
+            return {
+              ...c,
+              transactions: txs
+                .filter((t) => !dropIds.has(t.id))
+                .map((t) => (flagIds.has(t.id) ? { ...t, isNewSku: true } : t)),
+            };
+          });
+          return changed ? { ...prev, companies } : prev;
+        });
+      }, [appState.companies]);
+
       // Số tấn của vật tư LUÔN = Số lượng × Định mức (số lượng là gốc). Tự sửa mọi sai lệch tích lũy.
       useEffect(() => {
         setAppState((prev) => {
@@ -1454,6 +1489,46 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           return changed ? { ...prev, companies } : prev;
         });
       }, [appState.companies]);
+
+      // Phát hiện giao dịch trùng (cùng số phiếu, ngày, công ty, tên VT, cùng loại)
+      const duplicateTxs = useMemo(() => {
+        const groups = {};
+        transactions.forEach((tx) => {
+          if ((tx.type !== 'IN' && tx.type !== 'OUT') || !String(tx.receiptNo || '').trim()) return;
+          const key = txDupKey(tx.type, tx.receiptNo, tx.txDate, tx.code, tx.name);
+          (groups[key] = groups[key] || []).push(tx);
+        });
+        const dups = [];
+        Object.values(groups).forEach((list) => {
+          if (list.length < 2) return;
+          // giữ 1 bản: ưu tiên bản "vật tư mới", nếu không thì bản cũ nhất (cuối danh sách)
+          const keeper = list.find((t) => t.isNewSku) || list[list.length - 1];
+          list.forEach((t) => { if (t.id !== keeper.id) dups.push(t); });
+        });
+        return dups;
+      }, [transactions]);
+
+      const handleRemoveDuplicateTx = () => {
+        if (duplicateTxs.length === 0) return;
+        const ok = window.confirm(
+          `Xóa ${duplicateTxs.length} giao dịch trùng và hoàn trả tồn kho tương ứng? Mỗi phiếu trùng sẽ giữ lại 1 bản.`
+        );
+        if (!ok) return;
+        const ids = new Set(duplicateTxs.map((t) => t.id));
+        updateActiveCompany((c) => {
+          let inv = c.inventory;
+          duplicateTxs.forEach((tx) => {
+            inv = inv.map((item) => {
+              if (item.uid !== tx.skuUid) return item;
+              const q = Number(item.qty) || 0;
+              const nextQ = tx.type === 'IN' ? Math.max(0, q - tx.qty) : q + tx.qty;
+              return { ...item, qty: Number(nextQ.toFixed(4)) };
+            });
+          });
+          return { ...c, inventory: inv, transactions: c.transactions.filter((t) => !ids.has(t.id)) };
+        });
+        showToast(`Đã xóa ${duplicateTxs.length} giao dịch trùng và hoàn trả tồn kho.`, 'success');
+      };
 
       const currentMonthTransactions = useMemo(
         () => transactions.filter((tx) => monthSortValue(getMonthKeyFromTx(tx)) >= monthSortValue(currentMonthKey)),
@@ -1493,6 +1568,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             const byWarehouse = {};
             e.txs.forEach((tx) => {
               if (tx.type === 'ADD_SKU') { skuCount += 1; return; }
+              if (tx.isNewSku) skuCount += 1;
               if (tx.type !== 'IN' && tx.type !== 'OUT') return;
               const rawLabel = String(tx.code || '').trim() || 'Chưa rõ';
               const key = compactCode(rawLabel) || 'chuaro';
@@ -2939,9 +3015,40 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           return;
         }
 
+        // Cảnh báo nếu phiếu này đã được ghi nhận trước đó (tránh nhập 2 lần)
+        {
+          const seenKeys = new Set(
+            transactions
+              .filter((t) => (t.type === 'IN' || t.type === 'OUT') && String(t.receiptNo || '').trim())
+              .map((t) => txDupKey(t.type, t.receiptNo, t.txDate, t.code, t.name))
+          );
+          const dupLabels = [];
+          for (const receipt of receiptDrafts) {
+            const rType = receipt.type === 'IN' ? 'IN' : 'OUT';
+            const rNo = String(receipt.receiptNo || '').trim();
+            if (!rNo) continue;
+            for (const row of receipt.rows || []) {
+              const comp = resolveCompanyLabel(row.code, inventory) || row.code;
+              const key = txDupKey(rType, rNo, receipt.docDate || getTodayDateInputValue(), comp, row.name);
+              if (seenKeys.has(key)) dupLabels.push(`Phiếu ${rNo} - ${row.name}`);
+              seenKeys.add(key);
+            }
+          }
+          if (dupLabels.length > 0) {
+            const goOn = window.confirm(
+              `Phát hiện phiếu đã được ghi nhận trước đó:\n${dupLabels.join('\n')}\n\nGhi nhận lần nữa sẽ NHÂN ĐÔI số lượng. Bạn có chắc vẫn muốn ghi nhận?`
+            );
+            if (!goOn) {
+              setImageErrorMsg('Đã hủy vì phiếu bị trùng. Nếu chưa ghi nhận, hãy kiểm tra Số phiếu / Ngày trên phiếu.');
+              return;
+            }
+          }
+        }
+
         let nextInventory = [...inventory];
         const newTxRecords = [];
         let createdSkuCount = 0;
+        const freshSkuUids = new Set();
 
         for (const receipt of receiptDrafts) {
           const effectiveType = receipt.type === 'IN' ? 'IN' : 'OUT';
@@ -2999,20 +3106,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
               nextInventory = [newSku, ...nextInventory];
               targetIdx = 0;
               createdSkuCount += 1;
-              newTxRecords.push({
-                id: `addsku-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                timestamp: dateInputToIso(effectiveDate),
-                txDate: effectiveDate,
-                receiptNo: effectiveReceipt,
-                type: 'ADD_SKU',
-                skuUid: newUid,
-                code: compForNew,
-                name: rowNameRaw,
-                qty: 0,
-                tons: 0,
-                source: effectiveSource,
-                note: effectiveReceipt ? `Thêm vật tư mới • Số phiếu ${effectiveReceipt}` : 'Thêm vật tư mới từ phiếu ảnh',
-              });
+              freshSkuUids.add(newUid);
             }
 
             const targetItem = nextInventory[targetIdx];
@@ -3042,8 +3136,11 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             };
 
             const notePieces = [];
-            if (effectiveReceipt) notePieces.push(`Số phiếu ${effectiveReceipt}`);
-            if (row.note) notePieces.push(row.note);
+            const rowNoteStr = String(row.note || '');
+            if (effectiveReceipt && !rowNoteStr.includes(`Số phiếu ${effectiveReceipt}`)) notePieces.push(`Số phiếu ${effectiveReceipt}`);
+            if (rowNoteStr) notePieces.push(rowNoteStr);
+            const flagNewSku = freshSkuUids.has(targetItem.uid);
+            if (flagNewSku) freshSkuUids.delete(targetItem.uid);
             if (receiptHeaderNote && !notePieces.includes(receiptHeaderNote)) notePieces.push(receiptHeaderNote);
 
             newTxRecords.push({
@@ -3052,6 +3149,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
               txDate: effectiveDate,
               receiptNo: effectiveReceipt,
               type: effectiveType,
+              isNewSku: flagNewSku && effectiveType === 'IN',
               skuUid: targetItem.uid,
               code: getItemCompanyLabel(targetItem),
               name: targetItem.name,
@@ -3246,9 +3344,12 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           return { ...item, qty: revertedQty, tons: revertedTons };
         });
 
+        const finalInv = tx.isNewSku
+          ? nextInv.filter((item) => !(item.uid === tx.skuUid && (Number(item.qty) || 0) <= 0))
+          : nextInv;
         updateActiveCompany((c) => ({
           ...c,
-          inventory: nextInv,
+          inventory: finalInv,
           transactions: c.transactions.filter((t) => t.id !== tx.id),
         }));
         showToast(`Đã hoàn tác giao dịch ${tx.type === 'IN' ? 'Nhập' : 'Xuất'} ${tx.code}`, 'info');
@@ -4746,6 +4847,28 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                   </div>
                 </div>
 
+                {duplicateTxs.length > 0 && (
+                  <div className="mx-4 sm:mx-5 mt-4 p-3.5 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs sm:text-sm text-amber-900">
+                      <p className="font-extrabold">⚠️ Phát hiện {duplicateTxs.length} giao dịch bị ghi trùng phiếu</p>
+                      <ul className="mt-1 space-y-0.5 font-semibold">
+                        {duplicateTxs.slice(0, 5).map((t) => (
+                          <li key={t.id}>
+                            Phiếu {t.receiptNo} • {t.code} • {t.name} • {t.type === 'IN' ? 'Nhập' : 'Xuất'} {formatQty(t.qty)} bao ({formatTons(t.tons)} tấn) bị lặp
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRemoveDuplicateTx}
+                      className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                    >
+                      Xóa bản trùng &amp; hoàn trả tồn
+                    </button>
+                  </div>
+                )}
+
                 {currentMonthTransactions.length === 0 ? (
                   <div className="p-10 text-center space-y-2">
                     <p className="text-sm font-semibold text-slate-600">Tháng {currentMonthKey} chưa có giao dịch nào.</p>
@@ -4776,11 +4899,15 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                           const isIn = tx.type === 'IN';
                           const badgeClass = isAddSku
                             ? 'bg-indigo-100 text-indigo-800'
+                            : isIn && tx.isNewSku
+                            ? 'bg-teal-100 text-teal-800'
                             : isIn
                             ? 'bg-emerald-100 text-emerald-800'
                             : 'bg-rose-100 text-rose-800';
                           const badgeText = isAddSku
                             ? 'THÊM VẬT TƯ MỚI'
+                            : isIn && tx.isNewSku
+                            ? 'NHẬP KHO (VẬT TƯ MỚI)'
                             : isIn
                             ? 'NHẬP KHO'
                             : 'XUẤT KHO';
@@ -4996,7 +5123,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                               {shownTxs.map((tx) => {
                                 const isAdd = tx.type === 'ADD_SKU';
                                 const isIn = tx.type === 'IN';
-                                const badge = isAdd ? 'bg-indigo-100 text-indigo-800' : isIn ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800';
+                                const badge = isAdd ? 'bg-indigo-100 text-indigo-800' : isIn && tx.isNewSku ? 'bg-teal-100 text-teal-800' : isIn ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800';
                                 const color = isAdd ? 'text-indigo-700' : isIn ? 'text-emerald-700' : 'text-rose-700';
                                 const sign = isIn || isAdd ? '+' : '−';
                                 return (
@@ -5006,7 +5133,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                                     </td>
                                     <td className="py-2.5 px-4 whitespace-nowrap">
                                       <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold ${badge}`}>
-                                        {isAdd ? 'THÊM VẬT TƯ MỚI' : isIn ? 'NHẬP KHO' : 'XUẤT KHO'}
+                                        {isAdd ? 'THÊM VẬT TƯ MỚI' : isIn && tx.isNewSku ? 'NHẬP KHO (VẬT TƯ MỚI)' : isIn ? 'NHẬP KHO' : 'XUẤT KHO'}
                                       </span>
                                     </td>
                                     <td className="py-2.5 px-4 font-bold text-slate-700 whitespace-nowrap">{tx.receiptNo || '—'}</td>
