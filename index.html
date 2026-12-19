@@ -298,6 +298,17 @@
 
     const compactCode = (str) => normalizeText(str).replace(/[^a-z0-9]/g, '');
 
+    // Dòng "Căn cứ vào lệnh giao hàng số ..." không cần lưu vào ghi chú
+    const isDeliveryOrderRef = (str) => {
+      const n = normalizeText(str);
+      return /^can\s*cu\b/.test(n) || /lenh\s*giao\s*hang/.test(n);
+    };
+    const stripDeliveryOrderRef = (str) =>
+      String(str || '')
+        .split(' • ')
+        .filter((seg) => seg.trim() && !isDeliveryOrderRef(seg))
+        .join(' • ');
+
     const dateInputToIso = (dateStr) => {
       if (!dateStr) return new Date().toISOString();
       const parts = String(dateStr).trim().split('-');
@@ -475,7 +486,7 @@
         if (gc && gc[1] && gc[1].trim().length >= 2) docNoteParts.push(gc[1].trim());
         else if (/\bxu[aấ]t\s*k[eèé]m\b/i.test(line) || /\bk[eèé]m\s*\d*\s*pallet/i.test(line)) docNoteParts.push(line.trim());
       }
-      const docNote = [...new Set(docNoteParts)].join(' • ');
+      const docNote = [...new Set(docNoteParts)].filter((t) => !isDeliveryOrderRef(t)).join(' • ');
 
       const rows = [];
       for (const line of lines) {
@@ -506,7 +517,7 @@
             tonsPerUnit: matched ? matched.tonsPerUnit : (qtyVal > 0 ? Number((tonsVal / qtyVal).toFixed(6)) : 0.025),
             isNewSku: !matched,
             matchedUid: matched ? matched.uid : '',
-            goodsNote: goodsNote.length >= 2 ? goodsNote : '',
+            goodsNote: goodsNote.length >= 2 && !isDeliveryOrderRef(goodsNote) ? goodsNote : '',
             note: receiptNo ? `Số phiếu ${receiptNo}` : '',
           });
         }
@@ -618,7 +629,7 @@ CẤU TRÚC PHIẾU - đọc đúng vị trí từng thông tin:
    - Bỏ qua dòng "Tổng cộng". Mỗi mặt hàng chỉ xuất hiện ĐÚNG 1 lần trong rows (không lặp lại dòng tổng).
 5. "type": "IN" nếu tiêu đề là PHIẾU NHẬP KHO, "OUT" nếu PHIẾU XUẤT KHO.
 6. "docDate": ngày trên phiếu, định dạng YYYY-MM-DD (phiếu dùng dd/mm/yyyy). "receiptNo": giá trị ô "Số:" (VD "00033").
-7. "docNote": mọi ghi chú KHÁC nằm ngoài bảng hàng (dòng "Ghi chú:", chữ viết tay dưới bảng, dòng "xuất kèm ... pallet", "Hợp đồng", điều kiện giao nhận...). Chép nguyên văn; nếu không có thì "". KHÔNG đưa chữ ký, tên người nhận, số xe, CMND vào docNote.
+7. "docNote": mọi ghi chú KHÁC nằm ngoài bảng hàng (dòng "Ghi chú:", chữ viết tay dưới bảng, dòng "xuất kèm ... pallet", "Hợp đồng", điều kiện giao nhận...). Chép nguyên văn; nếu không có thì "". KHÔNG đưa chữ ký, tên người nhận, số xe, CMND vào docNote. TUYỆT ĐỐI KHÔNG đưa dòng "Căn cứ vào lệnh giao hàng số ... ngày ... của ..." vào docNote hay rowNote (dòng đó không cần lưu).
 
 DANH MỤC KHO HIỆN CÓ (CHỈ dùng để viết đúng chính tả tên công ty; KHÔNG dùng để đoán tên vật tư. Vật tư không có trong danh mục là bình thường - vẫn chép đúng tên in trên phiếu):
 ${catalogSummary}
@@ -700,7 +711,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
               const key = `${compactCode(rowCode)}|${compactCode(rowName)}|${qty}|${tons}`;
               if (seenRowKeys.has(key)) return null;
               seenRowKeys.add(key);
-              const goodsNote = String(r?.rowNote ?? r?.note ?? '').replace(/\s+/g, ' ').trim();
+              const goodsNote = stripDeliveryOrderRef(String(r?.rowNote ?? r?.note ?? '').replace(/\s+/g, ' ').trim());
               const noteParts = [];
               if (receiptNo) noteParts.push(`Số phiếu ${receiptNo}`);
               if (refNo) noteParts.push(refNo);
@@ -723,7 +734,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             type,
             docDate,
             receiptNo,
-            docNote: String(parsedJson?.docNote || '').replace(/\s+/g, ' ').trim(),
+            docNote: stripDeliveryOrderRef(String(parsedJson?.docNote || '').replace(/\s+/g, ' ').trim()),
             note: receiptNo ? `Số phiếu ${receiptNo}` : '',
             rows:
               mappedRows.length > 0
@@ -1512,6 +1523,31 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             if (!cChanged) return c;
             changed = true;
             return { ...c, inventory: inv };
+          });
+          return changed ? { ...prev, companies } : prev;
+        });
+      }, [appState.companies]);
+
+      // Dọn các ghi chú cũ đã lỡ lưu dòng "Căn cứ vào lệnh giao hàng..."
+      useEffect(() => {
+        setAppState((prev) => {
+          let changed = false;
+          const clean = (tx) => {
+            const nNote = stripDeliveryOrderRef(tx.note);
+            const nDoc = stripDeliveryOrderRef(tx.docNote);
+            const nGoods = stripDeliveryOrderRef(tx.goodsNote);
+            if (nNote === (tx.note || '') && nDoc === (tx.docNote || '') && nGoods === (tx.goodsNote || '')) return tx;
+            changed = true;
+            return { ...tx, note: nNote, docNote: nDoc, goodsNote: nGoods };
+          };
+          const companies = prev.companies.map((c) => {
+            const before = changed;
+            const txs = (c.transactions || []).map(clean);
+            const archive = {};
+            Object.entries(c.monthlyArchive || {}).forEach(([k, a]) => {
+              archive[k] = { ...a, transactions: (a.transactions || []).map(clean) };
+            });
+            return changed === before ? c : { ...c, transactions: txs, monthlyArchive: archive };
           });
           return changed ? { ...prev, companies } : prev;
         });
@@ -3288,11 +3324,11 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             };
 
             const notePieces = [];
-            const rowNoteStr = String(row.note || '');
+            const rowNoteStr = stripDeliveryOrderRef(String(row.note || ''));
             if (effectiveReceipt && !rowNoteStr.includes(`Số phiếu ${effectiveReceipt}`)) notePieces.push(`Số phiếu ${effectiveReceipt}`);
             if (rowNoteStr) notePieces.push(rowNoteStr);
-            const goodsNote = String(row.goodsNote || '').trim();
-            const docNoteStr = String(receipt.docNote || '').trim();
+            const goodsNote = stripDeliveryOrderRef(String(row.goodsNote || '').trim());
+            const docNoteStr = stripDeliveryOrderRef(String(receipt.docNote || '').trim());
             if (goodsNote) notePieces.push(`Ghi chú: ${goodsNote}`);
             if (docNoteStr && docNoteStr !== goodsNote) notePieces.push(docNoteStr);
             const flagNewSku = freshSkuUids.has(targetItem.uid);
