@@ -556,6 +556,33 @@
       };
     }
 
+    // Ngày quét được: năm chỉ là năm nay hoặc về sau. Riêng phiếu cuối năm trước (trong 45 ngày) được giữ.
+    function fixReceiptDate(raw) {
+      const today = getTodayDateInputValue();
+      const nowYear = Number(today.slice(0, 4));
+      const show = (d) => d.split('-').reverse().join('/');
+      const daysFromToday = (d) => (Date.parse(d) - Date.parse(today)) / 86400000;
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(raw || ''));
+      if (!m || Number.isNaN(Date.parse(m[0]))) {
+        return { docDate: today, dateWarning: 'Không đọc được ngày, đang để ngày hôm nay. Hãy kiểm tra lại.' };
+      }
+      let docDate = m[0];
+      let dateWarning = '';
+      const year = Number(m[1]);
+      if (year < nowYear) {
+        if (year === nowYear - 1 && daysFromToday(docDate) >= -45) {
+          return { docDate, dateWarning: `Phiếu của năm trước (${show(docDate)}). Hãy kiểm tra lại.` };
+        }
+        const day = m[2] === '02' && m[3] === '29' ? '28' : m[3];
+        docDate = `${nowYear}-${m[2]}-${day}`;
+        dateWarning = `Đọc được năm ${year}, đã sửa thành ${show(docDate)}. Hãy đối chiếu với phiếu.`;
+      }
+      if (daysFromToday(docDate) > 31) {
+        dateWarning = `Ngày ${show(docDate)} còn xa trong tương lai. Hãy đối chiếu với phiếu.`;
+      }
+      return { docDate, dateWarning };
+    }
+
     function renderRotatedDataUrl(dataUrl, deltaDeg = 0, enhance = false) {
       return new Promise((resolve, reject) => {
         const img = new Image();
@@ -645,7 +672,7 @@ Ví dụ kết quả đúng cho một phiếu nhập:
 Ví dụ phiếu xuất có ghi chú ở cột GHI CHÚ:
 {"type":"OUT","docDate":"2026-12-18","receiptNo":"00179","companyName":"Tân Phú Sài Gòn","refNo":"","docNote":"","rows":[{"name":"PP 37MK10","qty":125,"tons":3.13,"rowNote":"KEM PL"}]}
 
-Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
+LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu thường là năm hiện tại hoặc về sau, không phải các năm cũ. Đọc kỹ từng chữ số của năm, chữ số 6 rất dễ bị nhầm thành 2.\n\nChỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
 
       const candidateModels = [
         modelName || 'gemini-3.5-flash-lite',
@@ -693,7 +720,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           const parsedJson = JSON.parse(jsonMatch ? jsonMatch[0] : rawJsonText);
 
           const type = parsedJson?.type === 'IN' ? 'IN' : 'OUT';
-          const docDate = parsedJson?.docDate || getTodayDateInputValue();
+          const { docDate, dateWarning } = fixReceiptDate(parsedJson?.docDate);
           const receiptNo = String(parsedJson?.receiptNo || '').trim();
           const defaultCompany = normalizeCustomerCompanyName(parsedJson?.companyName || '');
           const rawRows = Array.isArray(parsedJson?.rows) ? parsedJson.rows : [];
@@ -738,6 +765,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           return {
             type,
             docDate,
+            dateWarning,
             receiptNo,
             docNote: stripDeliveryOrderRef(String(parsedJson?.docNote || '').replace(/\s+/g, ' ').trim()),
             note: receiptNo ? `Số phiếu ${receiptNo}` : '',
@@ -3032,7 +3060,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
               imageIndex: imgIdx,
               fileName: imgObj.fileName,
               type: bestDraft?.type || 'OUT',
-              docDate: bestDraft?.docDate || getTodayDateInputValue(),
+              ...fixReceiptDate(bestDraft?.docDate),
               receiptNo: bestDraft?.receiptNo || '',
               note: bestDraft?.note || '',
               docNote: bestDraft?.docNote || '',
@@ -3069,7 +3097,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             imageIndex: activeImageIndex,
             fileName: currentImageItem?.fileName || 'Văn bản OCR',
             type: draft.type,
-            docDate: draft.docDate || getTodayDateInputValue(),
+            ...fixReceiptDate(draft.docDate),
             receiptNo: draft.receiptNo || '',
             note: draft.note || '',
             docNote: draft.docNote || '',
@@ -3134,7 +3162,8 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                   imageIndex: i,
                   fileName: imgObj.fileName,
                   type: d.type || 'OUT',
-                  docDate: d.docDate || getTodayDateInputValue(),
+                  docDate: d.docDate,
+                  dateWarning: d.dateWarning,
                   receiptNo: d.receiptNo || '',
                   note: d.note || '',
                   docNote: d.docNote || '',
@@ -4571,9 +4600,12 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                                   <input
                                     type="date"
                                     value={receipt.docDate || getTodayDateInputValue()}
-                                    onChange={(e) => handleUpdateReceiptMeta(receipt.id, { docDate: e.target.value })}
+                                    onChange={(e) => handleUpdateReceiptMeta(receipt.id, { docDate: e.target.value, dateWarning: '' })}
                                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-bold bg-white"
                                   />
+                                  {receipt.dateWarning && (
+                                    <p className="mt-1 text-[11px] font-bold text-amber-700">⚠️ {receipt.dateWarning}</p>
+                                  )}
                                 </div>
 
                                 <div>
