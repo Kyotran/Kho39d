@@ -104,7 +104,8 @@
       THRESHOLD: 'tantao_39d_low_threshold_v1',
     };
 
-    const MAX_BATCH_IMAGES = 5;
+    const MAX_BATCH_IMAGES = 10;
+    const AI_CONCURRENCY = 2; // số ảnh gửi AI cùng lúc
 
     const GEMINI_MODELS = [
       { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Mặc định - Nhanh & tiết kiệm)' },
@@ -555,13 +556,13 @@
       };
     }
 
-    function renderRotatedDataUrl(dataUrl, deltaDeg = 0) {
+    function renderRotatedDataUrl(dataUrl, deltaDeg = 0, enhance = false) {
       return new Promise((resolve, reject) => {
         const img = new Image();
         img.onload = () => {
           const deg = ((Number(deltaDeg) % 360) + 360) % 360;
           const swap = deg === 90 || deg === 270;
-          const maxDim = 1600;
+          const maxDim = 2000;
           let srcW = img.naturalWidth || img.width;
           let srcH = img.naturalHeight || img.height;
           if (!srcW || !srcH) {
@@ -577,12 +578,16 @@
           canvas.height = swap ? srcW : srcH;
           const ctx = canvas.getContext('2d');
           ctx.save();
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          if (enhance && 'filter' in ctx) ctx.filter = 'grayscale(1) contrast(1.35)';
+          ctx.imageSmoothingQuality = 'high';
           ctx.translate(canvas.width / 2, canvas.height / 2);
           ctx.rotate((deg * Math.PI) / 180);
           ctx.drawImage(img, -srcW / 2, -srcH / 2, srcW, srcH);
           ctx.restore();
 
-          const outDataUrl = canvas.toDataURL('image/jpeg', 0.86);
+          const outDataUrl = canvas.toDataURL('image/jpeg', 0.9);
           const base64Data = outDataUrl.split(',')[1] || '';
           resolve({ dataUrl: outDataUrl, base64Data, mimeType: 'image/jpeg' });
         };
@@ -2109,6 +2114,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
       const [imageStatusMsg, setImageStatusMsg] = useState('');
       const [imageErrorMsg, setImageErrorMsg] = useState('');
       const [receiptDrafts, setReceiptDrafts] = useState([]);
+      const failedImageIdsRef = useRef(new Set());
 
       const totalDraftRowsCount = useMemo(
         () => receiptDrafts.reduce((sum, p) => sum + (Array.isArray(p.rows) ? p.rows.length : 0), 0),
@@ -2836,6 +2842,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
       };
 
       const handleReceiptImageSelected = (e) => {
+        failedImageIdsRef.current.clear();
         const files = Array.from(e.target.files || []);
         e.target.value = '';
         if (files.length === 0) return;
@@ -2856,12 +2863,18 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
             (file, idx) =>
               new Promise((resolve) => {
                 const reader = new FileReader();
-                reader.onload = () =>
+                reader.onload = async () => {
+                  const raw = String(reader.result || '');
+                  let dataUrl = raw;
+                  try {
+                    dataUrl = (await renderRotatedDataUrl(raw, 0)).dataUrl;
+                  } catch {}
                   resolve({
                     id: `img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
                     fileName: file.name || `phieu-${idx + 1}.jpg`,
-                    dataUrl: String(reader.result || ''),
+                    dataUrl,
                   });
+                };
                 reader.onerror = () => resolve(null);
                 reader.readAsDataURL(file);
               })
@@ -2898,6 +2911,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
       };
 
       const handleRemoveImageAt = (indexToRemove) => {
+        failedImageIdsRef.current.clear();
         setImageQueue((prev) => {
           const next = prev.filter((_, idx) => idx !== indexToRemove);
           setActiveImageIndex((currIdx) => {
@@ -2913,6 +2927,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
       };
 
       const handleClearAllImages = () => {
+        failedImageIdsRef.current.clear();
         setImageQueue([]);
         setActiveImageIndex(0);
         setReceiptDrafts([]);
@@ -2921,8 +2936,9 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
       };
 
       const handleRunOfflineOcr = async () => {
+        failedImageIdsRef.current.clear();
         if (imageQueue.length === 0) {
-          setImageErrorMsg('Vui lòng chụp ảnh hoặc tải lên tối đa 5 ảnh phiếu trước khi quét OCR.');
+          setImageErrorMsg('Vui lòng chụp ảnh hoặc tải lên tối đa 10 ảnh phiếu trước khi quét OCR.');
           return;
         }
         if (!window.Tesseract) {
@@ -2934,7 +2950,16 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
         setImageErrorMsg('');
         setImageStatusMsg(`Đang khởi tạo bộ quét OCR Offline cho ${imageQueue.length} ảnh...`);
 
+        let worker = null;
+        let progressLabel = '';
         try {
+          worker = await window.Tesseract.createWorker('vie+eng', 1, {
+            logger: (m) => {
+              if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+                setImageStatusMsg(`${progressLabel} • ${Math.round(m.progress * 100)}%...`);
+              }
+            },
+          });
           const separatedReceipts = [];
           const combinedTexts = [];
           const updatedQueue = [...imageQueue];
@@ -2950,16 +2975,9 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
               setImageStatusMsg(
                 `Ảnh ${imgIdx + 1}/${updatedQueue.length} (${imgObj.fileName}) • Đang đọc góc ${ang}°...`
               );
-              const rendered = await renderRotatedDataUrl(imgObj.dataUrl, ang);
-              const result = await window.Tesseract.recognize(rendered.dataUrl, 'vie+eng', {
-                logger: (m) => {
-                  if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-                    setImageStatusMsg(
-                      `Ảnh ${imgIdx + 1}/${updatedQueue.length} (${ang}°) • ${Math.round(m.progress * 100)}%...`
-                    );
-                  }
-                },
-              });
+              progressLabel = `Ảnh ${imgIdx + 1}/${updatedQueue.length} (${ang}°)`;
+              const rendered = await renderRotatedDataUrl(imgObj.dataUrl, ang, true);
+              const result = await worker.recognize(rendered.dataUrl);
               const txt = String(result?.data?.text || '').trim();
               const candidateDraft = parseReceiptTextToDraft(txt, inventory);
 
@@ -3032,11 +3050,13 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
         } catch (err) {
           setImageErrorMsg(err?.message || 'Lỗi khi quét OCR Offline hàng loạt.');
         } finally {
+          if (worker) worker.terminate().catch(() => {});
           setIsAnalyzingImage(false);
         }
       };
 
       const handleParseOcrFallbackText = () => {
+        failedImageIdsRef.current.clear();
         const draft = parseReceiptTextToDraft(ocrFallbackText, inventory);
         if (!draft.ok) {
           setImageErrorMsg(draft.error);
@@ -3062,7 +3082,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
 
       const handleAnalyzeImageWithAI = async () => {
         if (imageQueue.length === 0) {
-          setImageErrorMsg('Vui lòng chụp ảnh hoặc tải lên tối đa 5 ảnh phiếu trước.');
+          setImageErrorMsg('Vui lòng chụp ảnh hoặc tải lên tối đa 10 ảnh phiếu trước.');
           return;
         }
         if (!geminiApiKey.trim()) {
@@ -3074,44 +3094,83 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
         setImageErrorMsg('');
 
         try {
-          const separatedReceipts = [];
+          const retryIds = new Set(failedImageIdsRef.current);
+          const isRetry = retryIds.size > 0;
+          const jobs = imageQueue
+            .map((imgObj, i) => ({ imgObj, i }))
+            .filter((j) => !isRetry || retryIds.has(j.imgObj.id));
+          const results = [];
+          const failures = [];
+          let nextJob = 0;
+          let done = 0;
 
-          for (let i = 0; i < imageQueue.length; i++) {
-            const imgObj = imageQueue[i];
-            setImageStatusMsg(
-              `Đang gửi ảnh ${i + 1}/${imageQueue.length} (${imgObj.fileName}) tới AI (${geminiModel})...`
-            );
+          const analyzeOne = async (imgObj) => {
             const rendered = await renderRotatedDataUrl(imgObj.dataUrl, 0);
-            const singleDraft = await extractTransactionsFromImageWithGemini({
-              base64Data: rendered.base64Data,
-              mimeType: rendered.mimeType,
-              apiKey: geminiApiKey,
-              modelName: geminiModel,
-              inventoryList: inventory,
-            });
+            for (let attempt = 1; ; attempt++) {
+              try {
+                return await extractTransactionsFromImageWithGemini({
+                  base64Data: rendered.base64Data,
+                  mimeType: rendered.mimeType,
+                  apiKey: geminiApiKey,
+                  modelName: geminiModel,
+                  inventoryList: inventory,
+                });
+              } catch (err) {
+                const msg = String(err?.message || '');
+                const temporary = /\((429|500|502|503|504)\)|Failed to fetch|NetworkError|Load failed|JSON/i.test(msg);
+                if (!temporary || attempt >= 4) throw err;
+                await new Promise((r) => setTimeout(r, 2000 * 2 ** (attempt - 1)));
+              }
+            }
+          };
 
-            separatedReceipts.push({
-              id: `receipt-ai-${i}-${Date.now()}`,
-              imageIndex: i,
-              fileName: imgObj.fileName,
-              type: singleDraft.type || 'OUT',
-              docDate: singleDraft.docDate || getTodayDateInputValue(),
-              receiptNo: singleDraft.receiptNo || '',
-              note: singleDraft.note || '',
-              docNote: singleDraft.docNote || '',
-              sourceLabel: `Hình ảnh AI (Ảnh #${i + 1})`,
-              rows: (singleDraft.rows || []).map((r, rIdx) => ({
-                ...r,
-                id: `ai-p${i}-r${rIdx}-${Date.now()}`,
-                note: r.note || singleDraft.note || '',
-              })),
-            });
-          }
+          const runner = async () => {
+            while (nextJob < jobs.length) {
+              const { imgObj, i } = jobs[nextJob++];
+              try {
+                const d = await analyzeOne(imgObj);
+                results.push({
+                  id: `receipt-ai-${i}-${Date.now()}`,
+                  imageIndex: i,
+                  fileName: imgObj.fileName,
+                  type: d.type || 'OUT',
+                  docDate: d.docDate || getTodayDateInputValue(),
+                  receiptNo: d.receiptNo || '',
+                  note: d.note || '',
+                  docNote: d.docNote || '',
+                  sourceLabel: `Hình ảnh AI (Ảnh #${i + 1})`,
+                  rows: (d.rows || []).map((r, rIdx) => ({
+                    ...r,
+                    id: `ai-p${i}-r${rIdx}-${Date.now()}`,
+                    note: r.note || d.note || '',
+                  })),
+                });
+              } catch (err) {
+                failures.push({ id: imgObj.id, i, message: err?.message || 'Lỗi không xác định' });
+              }
+              done += 1;
+              setImageStatusMsg(`Đã xử lý ${done}/${jobs.length} ảnh tới AI (${geminiModel})...`);
+            }
+          };
 
-          setReceiptDrafts(separatedReceipts);
-          setImageStatusMsg(
-            `AI đã bóc tách tách riêng ${separatedReceipts.length} phiếu. Hãy kiểm tra thông tin từng phiếu và bấm "Xác nhận ghi nhận".`
+          setImageStatusMsg(`Đang gửi ${jobs.length} ảnh tới AI (${geminiModel})...`);
+          await Promise.all(Array.from({ length: Math.min(AI_CONCURRENCY, jobs.length) }, runner));
+
+          failedImageIdsRef.current = new Set(failures.map((f) => f.id));
+          setReceiptDrafts((prev) =>
+            (isRetry ? [...prev, ...results] : results).sort((x, y) => x.imageIndex - y.imageIndex)
           );
+          setImageStatusMsg(
+            results.length
+              ? `AI đã bóc tách ${results.length}/${jobs.length} phiếu. Hãy kiểm tra từng phiếu và bấm "Xác nhận ghi nhận".`
+              : ''
+          );
+          if (failures.length) {
+            failures.sort((x, y) => x.i - y.i);
+            setImageErrorMsg(
+              `Ảnh lỗi: ${failures.map((f) => `#${f.i + 1}`).join(', ')} (${failures[0].message}). Bấm "Phân tích AI" lần nữa để quét lại riêng các ảnh lỗi.`
+            );
+          }
         } catch (err) {
           setImageErrorMsg(err?.message || 'Lỗi phân tích ảnh bằng AI.');
         } finally {
@@ -3547,6 +3606,59 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
           transactions: c.transactions.filter((t) => t.id !== tx.id),
         }));
         showToast(`Đã hoàn tác giao dịch ${tx.type === 'IN' ? 'Nhập' : 'Xuất'} ${tx.code}`, 'info');
+      };
+
+      const handleDeleteSummaryTx = (tx) => {
+        const label = tx.type === 'ADD_SKU' ? 'Thêm vật tư mới' : tx.type === 'IN' ? 'Nhập kho' : 'Xuất kho';
+        const effect =
+          tx.type === 'IN' ? `Tồn kho sẽ TRỪ lại ${formatQty(tx.qty)}.`
+          : tx.type === 'OUT' ? `Tồn kho sẽ CỘNG lại ${formatQty(tx.qty)}.`
+          : 'Mã vật tư chỉ bị gỡ khỏi kho nếu không còn giao dịch nào khác.';
+        const ok = window.confirm(
+          `Xóa giao dịch ${label}${tx.receiptNo ? ` (phiếu ${tx.receiptNo})` : ''}: ${tx.code} - ${tx.name}?\n\n${effect}\nThao tác này không thể hoàn tác.`
+        );
+        if (!ok) return;
+
+        setAppState((prev) => ({
+          ...prev,
+          companies: prev.companies.map((c) => {
+            const allTxs = [
+              ...(c.transactions || []),
+              ...Object.values(c.monthlyArchive || {}).flatMap((a) => a.transactions || []),
+            ];
+            if (!allTxs.some((t) => t.id === tx.id)) return c;
+
+            const isSame = (item) =>
+              tx.skuUid ? item.uid === tx.skuUid : getItemCompanyLabel(item) === tx.code && item.name === tx.name;
+            const usedElsewhere = allTxs.some((t) => t.id !== tx.id && tx.skuUid && t.skuUid === tx.skuUid);
+
+            let inv = c.inventory;
+            if (tx.type === 'IN' || tx.type === 'OUT') {
+              const sign = tx.type === 'IN' ? -1 : 1;
+              const adjust = (cur, delta) => Math.max(0, Number(((Number(cur) || 0) + sign * (Number(delta) || 0)).toFixed(4)));
+              inv = inv.map((item) =>
+                isSame(item) ? { ...item, qty: adjust(item.qty, tx.qty), tons: adjust(item.tons, tx.tons) } : item
+              );
+            }
+            if ((tx.type === 'ADD_SKU' || tx.isNewSku) && !usedElsewhere) {
+              inv = inv.filter((item) => !(isSame(item) && (tx.type === 'ADD_SKU' || (Number(item.qty) || 0) <= 0)));
+            }
+
+            const archive = {};
+            Object.entries(c.monthlyArchive || {}).forEach(([k, a]) => {
+              const list = (a.transactions || []).filter((t) => t.id !== tx.id);
+              if (list.length) archive[k] = { ...a, transactions: list, sig: list.map((t) => t.id).sort().join('|') };
+            });
+
+            return {
+              ...c,
+              inventory: inv,
+              transactions: (c.transactions || []).filter((t) => t.id !== tx.id),
+              monthlyArchive: archive,
+            };
+          }),
+        }));
+        showToast(`Đã xóa giao dịch ${label} ${tx.code}.`, 'success');
       };
 
       return (
@@ -4139,13 +4251,13 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                   <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
                     <div>
                       <span className="inline-block text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                        Quét Hàng Loạt Tối Đa 5 Ảnh • Tách Riêng Từng Phiếu
+                        Quét Hàng Loạt Tối Đa 10 Ảnh • Tách Riêng Từng Phiếu
                       </span>
                       <h2 className="text-base sm:text-lg font-bold text-slate-900 mt-1">
-                        Nhận dữ liệu Nhập / Xuất bằng Hình ảnh (Chụp phiếu hoặc Tải tối đa 5 ảnh)
+                        Nhận dữ liệu Nhập / Xuất bằng Hình ảnh (Chụp phiếu hoặc Tải tối đa 10 ảnh)
                       </h2>
                       <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-                        Chọn tối đa <strong>5 ảnh</strong> mỗi lần quét. Mỗi phiếu sẽ được bóc tách và hiển thị tách riêng để bạn kiểm tra, tạo <strong>Mã VT mới</strong> và ghi nhận.
+                        Chọn tối đa <strong>10 ảnh</strong> mỗi lần quét. Mỗi phiếu sẽ được bóc tách và hiển thị tách riêng để bạn kiểm tra, tạo <strong>Mã VT mới</strong> và ghi nhận.
                       </p>
                     </div>
 
@@ -4167,7 +4279,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 disabled:opacity-40 text-blue-800 border border-blue-200 text-xs sm:text-sm font-bold transition cursor-pointer"
                       >
                         <IconUpload className="w-4 h-4" />
-                        <span>Tải tối đa 5 ảnh ({imageQueue.length}/{MAX_BATCH_IMAGES})</span>
+                        <span>Tải tối đa 10 ảnh ({imageQueue.length}/{MAX_BATCH_IMAGES})</span>
                       </button>
 
                       <button
@@ -4543,7 +4655,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                       <div className="flex justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => setReceiptDrafts([])}
+                          onClick={() => { failedImageIdsRef.current.clear(); setReceiptDrafts([]); }}
                           className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs sm:text-sm font-bold cursor-pointer"
                         >
                           Hủy nháp
@@ -5361,6 +5473,7 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                                 <th className="py-3 px-4 font-bold text-right">SL</th>
                                 <th className="py-3 px-4 font-bold text-right">Tấn</th>
                                 <th className="py-3 px-4 font-bold">Ghi chú</th>
+                                <th className="py-3 px-4 font-bold text-center">Xóa</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
@@ -5388,6 +5501,16 @@ Chỉ trả về JSON đúng cấu trúc trên, không thêm giải thích.`;
                                     <td className={`py-2.5 px-4 text-right font-bold tabular-nums ${color}`}>{sign}{formatTons(tx.tons)}</td>
                                     <td className="py-2.5 px-4 text-slate-600">
                                       {tx.note}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-center">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteSummaryTx(tx)}
+                                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold whitespace-nowrap cursor-pointer"
+                                        aria-label={`Xóa giao dịch ${tx.code} ${tx.name}`}
+                                      >
+                                        Xóa
+                                      </button>
                                     </td>
                                   </tr>
                                 );
