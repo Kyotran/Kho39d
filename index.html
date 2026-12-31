@@ -1225,7 +1225,15 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
       fileRows.forEach((r) => {
         // Phòng khi AI đọc lộn cột: mã vật tư nằm ở ô công ty
         const swapped = !map.has(compactCode(r.code)) && r.company && map.has(compactCode(r.company));
-        const row = rowFor(swapped ? r.company : r.code);
+        const code = swapped ? r.company : r.code;
+        let row = null;
+        // Tên bị cắt cụt "...": khớp theo phần đầu; trùng nhiều mã thì chỉ nhận mã có đúng số lượng
+        if (/(\.{2,}|…)\s*$/.test(code) && compactCode(code).length >= 8) {
+          let found = [...map.values()].filter((a) => a.app !== null && compactCode(a.code).startsWith(compactCode(code)));
+          if (found.length > 1) found = found.filter((a) => a.app === r.qty);
+          if (found.length === 1) row = found[0];
+        }
+        row = row || rowFor(code);
         row.file = (row.file || 0) + r.qty;
       });
       const order = { 'Lệch': 0, 'Chỉ có trong file': 1, 'Chỉ có trong app': 2, 'Khớp': 3 };
