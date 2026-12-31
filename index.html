@@ -1191,7 +1191,7 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
         fr.onerror = () => rej(new Error('Không đọc được ảnh.'));
         fr.readAsDataURL(file);
       });
-      const prompt = 'Ảnh là bảng tồn kho. Trả về duy nhất JSON {"rows":[{"company":"","code":"","qty":0}]}. code = mã vật tư (nếu không có cột mã thì lấy tên vật tư), chép nguyên văn. qty = số lượng tồn (không lấy trọng lượng tấn), là số không có dấu phân cách hàng nghìn. company = tên công ty nếu có, không có thì "". Bỏ dòng tổng cộng. Không đoán.';
+      const prompt = 'Ảnh là bảng tồn kho. Trả về duy nhất JSON {"rows":[{"company":"","code":"","qty":0}]}. code = tên hàng / tên vật tư và quy cách (cột "Tên Vt", "Tên hàng"), ví dụ "MLLDPE XN9999SS", chép nguyên văn; TUYỆT ĐỐI không lấy mã kho (ví dụ 39D), số thứ tự hay tên công ty. company = tên khách hàng ở cột "Tên công ty" hoặc dòng tiêu đề nhóm, không có thì "". qty = số lượng tồn cuối (số bao), không lấy trọng lượng tấn, không có dấu phân cách hàng nghìn. Đọc đủ mọi dòng, bỏ dòng tổng cộng. Không đoán.';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
       const resp = await fetch(url, {
         method: 'POST',
@@ -1209,27 +1209,31 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
         .filter((x) => x.code && x.qty !== null);
     };
 
+    // Chỉ so theo mã VT và số lượng: cùng mã thì cộng dồn, không xét công ty
     const compareStock = (inventory, fileRows) => {
-      const comp = (v) => compactCode(normalizeCustomerCompanyName(v || ''));
-      const useCompany = fileRows.some((r) => r.company);
       const map = new Map();
-      const add = (company, code, field, qty) => {
-        const key = `${useCompany ? comp(company) : ''}|${compactCode(code)}`;
-        const row = map.get(key) || { company, code, app: null, file: null };
-        row[field] = (row[field] || 0) + qty;
-        map.set(key, row);
+      const rowFor = (code) => {
+        const key = compactCode(code);
+        if (!map.has(key)) map.set(key, { code, app: null, file: null, items: [] });
+        return map.get(key);
       };
       inventory.forEach((i) => {
-        add(getItemCompanyLabel(i), i.name, 'app', Number(i.qty) || 0);
-        const row = map.get(`${useCompany ? comp(getItemCompanyLabel(i)) : ''}|${compactCode(i.name)}`);
-        (row.items = row.items || []).push(i);
+        const row = rowFor(i.name);
+        row.app = (row.app || 0) + (Number(i.qty) || 0);
+        row.items.push(i);
       });
-      fileRows.forEach((r) => add(r.company, r.code, 'file', r.qty));
+      fileRows.forEach((r) => {
+        // Phòng khi AI đọc lộn cột: mã vật tư nằm ở ô công ty
+        const swapped = !map.has(compactCode(r.code)) && r.company && map.has(compactCode(r.company));
+        const row = rowFor(swapped ? r.company : r.code);
+        row.file = (row.file || 0) + r.qty;
+      });
+      const order = { 'Lệch': 0, 'Chỉ có trong file': 1, 'Chỉ có trong app': 2, 'Khớp': 3 };
       return [...map.values()].map((r) => {
         const diff = Math.round(((r.file || 0) - (r.app || 0)) * 10000) / 10000;
         const status = r.app === null ? 'Chỉ có trong file' : r.file === null ? 'Chỉ có trong app' : diff === 0 ? 'Khớp' : 'Lệch';
         return { ...r, diff, status };
-      }).sort((a, b) => (a.status === 'Khớp') - (b.status === 'Khớp'));
+      }).sort((a, b) => order[a.status] - order[b.status]);
     };
 
     function CompareStockModal({ onEdit, inventory, allInventory, apiKey, model, onClose }) {
@@ -1258,8 +1262,8 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
       const shown = onlyDiff ? result.filter((r) => r.status !== 'Khớp') : result;
       const exportResult = () => {
         const ws = XLSX.utils.aoa_to_sheet([
-          ['Công ty', 'Mã VT', 'Tồn trên app', 'Tồn trong file', 'Chênh lệch (file - app)', 'Kết quả'],
-          ...result.map((r) => [r.company, r.code, r.app ?? '', r.file ?? '', r.diff, r.status]),
+          ['Mã VT', 'Tồn trên app', 'Tồn trong file', 'Chênh lệch (file - app)', 'Kết quả'],
+          ...result.map((r) => [r.code, r.app ?? '', r.file ?? '', r.diff, r.status]),
         ]);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'So_Sanh');
@@ -1292,13 +1296,12 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
                   <table className="w-full text-xs sm:text-sm">
                     <thead>
                       <tr className="text-left border-b">
-                        {['Công ty', 'Mã VT', 'App', 'File', 'Lệch', 'Kết quả', 'Sửa'].map((h) => <th key={h} className="p-1.5">{h}</th>)}
+                        {['Mã VT', 'App', 'File', 'Lệch', 'Kết quả', 'Sửa'].map((h) => <th key={h} className="p-1.5">{h}</th>)}
                       </tr>
                     </thead>
                     <tbody>
                       {shown.map((r, i) => (
                         <tr key={i} className={`border-b ${r.status === 'Khớp' ? '' : 'bg-amber-50'}`}>
-                          <td className="p-1.5">{r.company}</td>
                           <td className="p-1.5 font-bold">{r.code}</td>
                           <td className="p-1.5">{r.app === null ? '—' : formatQty(r.app)}</td>
                           <td className="p-1.5">{r.file === null ? '—' : formatQty(r.file)}</td>
