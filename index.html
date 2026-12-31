@@ -1150,6 +1150,182 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
       </svg>
     );
 
+    // ====== SO SÁNH MÃ VT & SỐ LƯỢNG TỒN VỚI FILE EXCEL / ẢNH ======
+    const parseQtyVN = (v) => {
+      if (typeof v === 'number') return v;
+      let t = String(v ?? '').replace(/\s/g, '');
+      if (!t) return null;
+      if (/^\d{1,3}([.,]\d{3})+$/.test(t)) t = t.replace(/[.,]/g, '');
+      else if (t.includes(',') && t.includes('.')) t = t.replace(/\./g, '').replace(',', '.');
+      else t = t.replace(',', '.');
+      const n = Number(t);
+      return Number.isFinite(n) ? n : null;
+    };
+
+    const readCompareExcel = async (file) => {
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const name = wb.SheetNames.find((n) => normalizeText(n).includes('ton')) || wb.SheetNames[0];
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '' });
+      for (let r = 0; r < Math.min(rows.length, 20); r++) {
+        const h = rows[r].map((c) => normalizeText(c).trim());
+        const find = (re) => h.findIndex((c) => re.test(c));
+        let code = find(/^ma ?(vt|vat tu|hang)/);
+        if (code < 0) code = find(/^(ten ?(vt|vat tu|hang)|ma$|code$|sku$)/);
+        let qty = h.findIndex((c) => /so luong|^sl|ton cuoi|^ton|qty/.test(c) && !/tan|trong luong/.test(c));
+        if (code < 0 || qty < 0) continue;
+        const company = find(/cong ty|khach hang|company/);
+        return rows.slice(r + 1).map((row) => ({
+          company: company >= 0 ? String(row[company]).trim() : '',
+          code: String(row[code]).trim(),
+          qty: parseQtyVN(row[qty]),
+        })).filter((x) => x.code && x.qty !== null && !normalizeText(x.code).includes('tong cong'));
+      }
+      throw new Error('Không tìm thấy cột "Mã VT" (hoặc "Tên VT") và cột "Số lượng" trong file.');
+    };
+
+    const readCompareImage = async (file, apiKey, model) => {
+      if (!String(apiKey || '').trim()) throw new Error('Cần nhập Gemini API Key trong phần đọc ảnh trước.');
+      const data64 = await new Promise((res, rej) => {
+        const fr = new FileReader();
+        fr.onload = () => res(String(fr.result).split(',')[1]);
+        fr.onerror = () => rej(new Error('Không đọc được ảnh.'));
+        fr.readAsDataURL(file);
+      });
+      const prompt = 'Ảnh là bảng tồn kho. Trả về duy nhất JSON {"rows":[{"company":"","code":"","qty":0}]}. code = mã vật tư (nếu không có cột mã thì lấy tên vật tư), chép nguyên văn. qty = số lượng tồn (không lấy trọng lượng tấn), là số không có dấu phân cách hàng nghìn. company = tên công ty nếu có, không có thì "". Bỏ dòng tổng cộng. Không đoán.';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: file.type || 'image/jpeg', data: data64 } }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data?.error?.message || `Lỗi AI (${resp.status})`);
+      const json = JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+      return (json.rows || [])
+        .map((x) => ({ company: String(x.company || '').trim(), code: String(x.code || '').trim(), qty: parseQtyVN(x.qty) }))
+        .filter((x) => x.code && x.qty !== null);
+    };
+
+    const compareStock = (inventory, fileRows) => {
+      const comp = (v) => compactCode(normalizeCustomerCompanyName(v || ''));
+      const useCompany = fileRows.some((r) => r.company);
+      const map = new Map();
+      const add = (company, code, field, qty) => {
+        const key = `${useCompany ? comp(company) : ''}|${compactCode(code)}`;
+        const row = map.get(key) || { company, code, app: null, file: null };
+        row[field] = (row[field] || 0) + qty;
+        map.set(key, row);
+      };
+      inventory.forEach((i) => {
+        add(getItemCompanyLabel(i), i.name, 'app', Number(i.qty) || 0);
+        const row = map.get(`${useCompany ? comp(getItemCompanyLabel(i)) : ''}|${compactCode(i.name)}`);
+        (row.items = row.items || []).push(i);
+      });
+      fileRows.forEach((r) => add(r.company, r.code, 'file', r.qty));
+      return [...map.values()].map((r) => {
+        const diff = Math.round(((r.file || 0) - (r.app || 0)) * 10000) / 10000;
+        const status = r.app === null ? 'Chỉ có trong file' : r.file === null ? 'Chỉ có trong app' : diff === 0 ? 'Khớp' : 'Lệch';
+        return { ...r, diff, status };
+      }).sort((a, b) => (a.status === 'Khớp') - (b.status === 'Khớp'));
+    };
+
+    function CompareStockModal({ onEdit, inventory, allInventory, apiKey, model, onClose }) {
+      const [fileRows, setFileRows] = React.useState(null);
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState('');
+      const [onlyDiff, setOnlyDiff] = React.useState(true);
+      const [allStock, setAllStock] = React.useState(false);
+      const pick = async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        setBusy(true); setError(''); setFileRows(null);
+        try {
+          const rows = file.type.startsWith('image/')
+            ? await readCompareImage(file, apiKey, model)
+            : await readCompareExcel(file);
+          if (!rows.length) throw new Error('Không đọc được dòng vật tư nào.');
+          setFileRows(rows);
+        } catch (err) {
+          setError(err?.message || 'Không đọc được file.');
+        }
+        setBusy(false);
+      };
+      const result = fileRows ? compareStock(allStock ? allInventory : inventory, fileRows) : [];
+      const shown = onlyDiff ? result.filter((r) => r.status !== 'Khớp') : result;
+      const exportResult = () => {
+        const ws = XLSX.utils.aoa_to_sheet([
+          ['Công ty', 'Mã VT', 'Tồn trên app', 'Tồn trong file', 'Chênh lệch (file - app)', 'Kết quả'],
+          ...result.map((r) => [r.company, r.code, r.app ?? '', r.file ?? '', r.diff, r.status]),
+        ]);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'So_Sanh');
+        XLSX.writeFile(wb, `So_Sanh_Ton_${Date.now()}.xlsx`);
+      };
+      return (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3">
+          <div className="bg-white text-slate-800 rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col p-4 gap-3">
+            <div className="flex justify-between items-center">
+              <h3 className="font-extrabold">So sánh tồn kho</h3>
+              <button type="button" onClick={onClose} className="px-2 font-bold">✕</button>
+            </div>
+            <label className="text-sm flex gap-2 font-bold">
+              <input type="checkbox" checked={allStock} onChange={(e) => setAllStock(e.target.checked)} />
+              So sánh tất cả (gộp mọi kho trong app)
+            </label>
+            <input type="file" accept=".xlsx,.xls,.csv,image/*" onChange={pick} disabled={busy} className="text-sm" />
+            {busy && <p className="text-sm">⏳ Đang đọc...</p>}
+            {error && <p className="text-sm text-rose-600">{error}</p>}
+            {fileRows && (
+              <React.Fragment>
+                <p className="text-sm">
+                  Đọc được {fileRows.length} dòng • Khớp {result.filter((r) => r.status === 'Khớp').length} • Cần kiểm tra {result.filter((r) => r.status !== 'Khớp').length}
+                </p>
+                <label className="text-sm flex gap-2">
+                  <input type="checkbox" checked={onlyDiff} onChange={(e) => setOnlyDiff(e.target.checked)} />
+                  Chỉ xem dòng không khớp
+                </label>
+                <div className="overflow-auto">
+                  <table className="w-full text-xs sm:text-sm">
+                    <thead>
+                      <tr className="text-left border-b">
+                        {['Công ty', 'Mã VT', 'App', 'File', 'Lệch', 'Kết quả', 'Sửa'].map((h) => <th key={h} className="p-1.5">{h}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shown.map((r, i) => (
+                        <tr key={i} className={`border-b ${r.status === 'Khớp' ? '' : 'bg-amber-50'}`}>
+                          <td className="p-1.5">{r.company}</td>
+                          <td className="p-1.5 font-bold">{r.code}</td>
+                          <td className="p-1.5">{r.app === null ? '—' : formatQty(r.app)}</td>
+                          <td className="p-1.5">{r.file === null ? '—' : formatQty(r.file)}</td>
+                          <td className="p-1.5">{formatQty(r.diff)}</td>
+                          <td className="p-1.5">{r.status}</td>
+                          <td className="p-1.5 whitespace-nowrap">
+                            {(r.items || []).map((it, k) => (
+                              <button key={it.uid} type="button" onClick={() => onEdit(it)} className="mr-1 px-2 py-1 rounded-lg bg-blue-600 text-white font-bold">
+                                Sửa{r.items.length > 1 ? ` ${k + 1}` : ''}
+                              </button>
+                            ))}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <button type="button" onClick={exportResult} className="self-end px-3 py-2 rounded-xl bg-emerald-600 text-white text-sm font-bold">
+                  Xuất kết quả Excel
+                </button>
+              </React.Fragment>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     const IconSync = ({ className = 'w-4 h-4' }) => (
       <svg className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
         <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
@@ -1228,7 +1404,31 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
       const [gsheetAutoPushDraft, setGsheetAutoPushDraft] = useState(true);
       const [gsheetAutoPullDraft, setGsheetAutoPullDraft] = useState(true);
 
-      const isPullingFromSheetRef = useRef(false);
+      const [compareOpen, setCompareOpen] = useState(false);
+      // ====== TỰ ĐỒNG BỘ: theo dõi thay đổi giữa máy này và Sheet ======
+      const PENDING_KEY = 'gsheet_pending_push';
+      // Không so sánh công ty đang chọn và lịch sử tháng (tự tính lại từ giao dịch)
+      const dataSignature = (st) =>
+        JSON.stringify((st?.companies || []).map(({ monthlyArchive, ...c }) => c));
+      const appStateRef = useRef(appState);
+      appStateRef.current = appState;
+      const lastSyncedRef = useRef(null); // dữ liệu đã khớp với Sheet
+      const editVersionRef = useRef(0); // tăng mỗi khi máy này sửa dữ liệu
+      const pushingRef = useRef(0);
+      const pullingRef = useRef(false);
+      const setPending = (v) => {
+        try {
+          if (v) localStorage.setItem(PENDING_KEY, '1');
+          else localStorage.removeItem(PENDING_KEY);
+        } catch {}
+      };
+      const hasPending = () => {
+        try {
+          return localStorage.getItem(PENDING_KEY) === '1';
+        } catch {
+          return false;
+        }
+      };
       const hasAutoPulledOnMountRef = useRef(false);
       const pushTimerRef = useRef(null);
 
@@ -1247,6 +1447,7 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
           const cleanUrl = String(targetUrl || '').trim();
           if (!cleanUrl) return false;
           setGsheetSyncStatus('syncing');
+          pushingRef.current += 1;
           try {
             const resp = await fetch(cleanUrl, {
               method: 'POST',
@@ -1257,6 +1458,9 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
             if (!resp.ok || data?.ok === false) {
               throw new Error(data?.error || `HTTP ${resp.status}`);
             }
+            const sentSignature = dataSignature(stateToPush);
+            lastSyncedRef.current = sentSignature;
+            if (dataSignature(appStateRef.current) === sentSignature) setPending(false);
             const syncTime = data?.updatedAt || new Date().toISOString();
             setGsheetLastSyncAt(syncTime);
             setGsheetSyncStatus('synced');
@@ -1270,13 +1474,15 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
               showToast(`Lỗi đồng bộ lên Sheet: ${err?.message || 'Không kết nối được'}`, 'error');
             }
             return false;
+          } finally {
+            pushingRef.current -= 1;
           }
         },
         [showToast]
       );
 
       const pullStateFromGoogleSheets = useCallback(
-        async (targetUrl, silent = false) => {
+        async (targetUrl, silent = false, force = !silent) => {
           const cleanUrl = String(targetUrl || '').trim();
           if (!cleanUrl) {
             if (!silent) {
@@ -1284,7 +1490,11 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
             }
             return false;
           }
-          setGsheetSyncStatus('syncing');
+          // Tự động tải: không ghi đè khi máy này còn thay đổi chưa đẩy lên
+          if (!force && (pullingRef.current || pushingRef.current > 0 || hasPending())) return false;
+          pullingRef.current = true;
+          const versionAtStart = editVersionRef.current;
+          if (!silent) setGsheetSyncStatus('syncing');
           try {
             const sep = cleanUrl.includes('?') ? '&' : '?';
             const resp = await fetch(`${cleanUrl}${sep}_t=${Date.now()}`, {
@@ -1294,7 +1504,13 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
             if (!resp.ok || data?.ok === false) {
               throw new Error(data?.error || `HTTP ${resp.status}`);
             }
+            if (data?.ok !== true && !data?.state) {
+              throw new Error('Sheet trả về dữ liệu không đọc được.');
+            }
+            // Người dùng vừa sửa trong lúc đang tải thì bỏ kết quả cũ
+            if (!force && editVersionRef.current !== versionAtStart) return false;
             if (!data?.state) {
+              if (gsheetAutoPush) pushStateToGoogleSheets(cleanUrl, appStateRef.current, true);
               setGsheetSyncStatus('synced');
               if (!silent) {
                 showToast('Sheet hiện chưa có dữ liệu. Bạn có thể bấm "Đẩy dữ liệu lên Sheet".', 'info');
@@ -1305,11 +1521,18 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
             if (!sanitized) {
               throw new Error('Cấu trúc dữ liệu trên Sheet không hợp lệ.');
             }
-            isPullingFromSheetRef.current = true;
-            setAppState(sanitized);
-            try {
-              localStorage.setItem(STORAGE_KEY_V3, JSON.stringify(sanitized));
-            } catch {}
+            const remoteSignature = dataSignature(sanitized);
+            lastSyncedRef.current = remoteSignature;
+            setPending(false);
+            if (remoteSignature !== dataSignature(appStateRef.current)) {
+              // Giữ nguyên công ty đang xem trên máy này
+              const currentId = appStateRef.current.activeCompanyId;
+              const next = sanitized.companies.some((c) => c.id === currentId)
+                ? { ...sanitized, activeCompanyId: currentId }
+                : sanitized;
+              appStateRef.current = next;
+              setAppState(next);
+            }
             setGsheetLastSyncAt(data?.updatedAt || new Date().toISOString());
             setGsheetSyncStatus('synced');
             if (!silent) {
@@ -1322,9 +1545,11 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
               showToast(`Lỗi tải dữ liệu từ Sheet: ${err?.message || 'Không kết nối được'}`, 'error');
             }
             return false;
+          } finally {
+            pullingRef.current = false;
           }
         },
-        [showToast]
+        [showToast, gsheetAutoPush, pushStateToGoogleSheets]
       );
 
       useEffect(() => {
@@ -1334,10 +1559,14 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
           console.error('Lỗi lưu localStorage:', err);
         }
 
-        if (isPullingFromSheetRef.current) {
-          isPullingFromSheetRef.current = false;
-          return;
+        const signature = dataSignature(appState);
+        if (lastSyncedRef.current === null) {
+          lastSyncedRef.current = hasPending() ? '' : signature;
         }
+        // Chỉ đẩy khi dữ liệu thực sự thay đổi
+        if (signature === lastSyncedRef.current) return;
+        editVersionRef.current += 1;
+        if (gsheetUrl.trim()) setPending(true);
 
         if (gsheetUrl.trim() && gsheetAutoPush) {
           if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
@@ -1358,6 +1587,32 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
           pullStateFromGoogleSheets(gsheetUrl, true);
         }
       }, [gsheetUrl, gsheetAutoPull, pullStateFromGoogleSheets]);
+
+      // Kiểm tra Sheet mỗi 5 giây và ngay khi quay lại tab / có mạng lại
+      useEffect(() => {
+        if (!gsheetUrl.trim() || !gsheetAutoPull) return;
+        const tick = () => {
+          if (document.hidden) return;
+          if (hasPending() && gsheetAutoPush) {
+            // Lần đẩy trước bị lỗi thì thử lại
+            if (pushingRef.current === 0) {
+              pushStateToGoogleSheets(gsheetUrl, appStateRef.current, true);
+            }
+            return;
+          }
+          pullStateFromGoogleSheets(gsheetUrl, true);
+        };
+        const timer = setInterval(tick, 5000);
+        document.addEventListener('visibilitychange', tick);
+        window.addEventListener('focus', tick);
+        window.addEventListener('online', tick);
+        return () => {
+          clearInterval(timer);
+          document.removeEventListener('visibilitychange', tick);
+          window.removeEventListener('focus', tick);
+          window.removeEventListener('online', tick);
+        };
+      }, [gsheetUrl, gsheetAutoPull, gsheetAutoPush, pullStateFromGoogleSheets, pushStateToGoogleSheets]);
 
       const openGsheetModal = () => {
         setGsheetUrlDraft(gsheetUrl);
@@ -1381,7 +1636,7 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
         if (trimmedUrl) {
           showToast('Đã lưu Web App URL Google Sheets. Đang đồng bộ...', 'success');
           if (gsheetAutoPullDraft) {
-            await pullStateFromGoogleSheets(trimmedUrl, true);
+            await pullStateFromGoogleSheets(trimmedUrl, true, true);
           } else if (gsheetAutoPushDraft) {
             await pushStateToGoogleSheets(trimmedUrl, appState, true);
           }
@@ -1886,6 +2141,7 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
       const [editSkuQty, setEditSkuQty] = useState(0);
       const [editSkuNote, setEditSkuNote] = useState('');
 
+      const editOrigQtyRef = useRef(0);
       const openEditSkuModal = (item) => {
         const currentCompany = getItemCompanyLabel(item);
         setEditingSkuUid(item.uid);
@@ -1894,6 +2150,7 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
         setEditSkuName(item.name);
         setEditSkuTonsPerUnit(String(item.tonsPerUnit ?? 0.025));
         setEditSkuQty(Number(item.qty) || 0);
+        editOrigQtyRef.current = Number(item.qty) || 0;
         setEditSkuNote(String(item.note || ''));
         setEditSkuModalOpen(true);
       };
@@ -1913,13 +2170,17 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
         updateActiveCompany((c) => {
           const updatedList = c.inventory.map((item) => {
             if (item.uid !== editingSkuUid) return item;
-            const updatedTons = Number(((Number(item.qty) || 0) * nextTpu).toFixed(4));
+            // Chỉ đổi số lượng khi bạn thực sự sửa, để không đè số vừa đồng bộ từ máy khác
+            const typedQty = Math.max(0, Number(editSkuQty) || 0);
+            const nextQty = typedQty !== editOrigQtyRef.current ? typedQty : Number(item.qty) || 0;
+            const updatedTons = Number((nextQty * nextTpu).toFixed(4));
             return {
               ...item,
               code: nextCode,
               companyName: nextCompanyVal,
               name: nextName,
               tonsPerUnit: nextTpu,
+              qty: nextQty,
               tons: updatedTons,
               note: editSkuNote.trim(),
             };
@@ -3836,6 +4097,14 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
                   >
                     <IconSync className={`w-4 h-4 ${gsheetSyncStatus === 'syncing' ? 'animate-spin' : ''}`} />
                     <span>{gsheetSyncStatus === 'syncing' ? 'Đang đồng bộ...' : 'Đồng bộ Sheet'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setCompareOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-300 hover:bg-amber-200 text-slate-950 text-xs sm:text-sm font-extrabold cursor-pointer"
+                  >
+                    ⚖️ So sánh tồn
                   </button>
 
                   <button
@@ -6053,6 +6322,20 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
             </div>
           </footer>
 
+          {compareOpen && (
+            <CompareStockModal
+              inventory={inventory}
+              allInventory={appState.companies.flatMap((c) => (c.inventory || []).map((i) => ({ ...i, ownerId: c.id })))}
+              onEdit={(item) => {
+                if (item.ownerId) setAppState((prev) => ({ ...prev, activeCompanyId: item.ownerId }));
+                openEditSkuModal(item);
+              }}
+              apiKey={geminiApiKey}
+              model={geminiModel}
+              onClose={() => setCompareOpen(false)}
+            />
+          )}
+
           {gsheetModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
               <form
@@ -6604,7 +6887,16 @@ LƯU Ý VỀ NĂM: Hôm nay là ${getTodayDateInputValue()}. Năm trên phiếu 
                 </div>
 
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-200/80 text-xs text-amber-900">
-                  Số lượng tồn hiện tại: <strong>{formatQty(editSkuQty)}</strong> ĐV
+                  <label className="block font-bold">Số lượng tồn (ĐV)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    required
+                    value={editSkuQty}
+                    onChange={(e) => setEditSkuQty(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-900"
+                  />
                 </div>
 
                 <div className="flex justify-end gap-2 pt-2">
